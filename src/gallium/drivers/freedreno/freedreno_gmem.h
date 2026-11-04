@@ -44,6 +44,7 @@ struct fd_gmem_stateobj {
    uint16_t width, height;
    uint16_t maxpw, maxph; /* maximum pipe width/height */
    uint8_t num_vsc_pipes; /* number of pipes for a20x */
+   bool no_fit;           /* even the smallest bins exceed GMEM */
 
    struct fd_vsc_pipe vsc_pipe[32];
    struct fd_tile *tile;

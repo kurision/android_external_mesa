@@ -244,6 +244,15 @@ calc_nbins(struct gmem_key *key, struct fd_gmem_stateobj *gmem)
     * constraints:
     */
    while (!layout_gmem(key, nbins_x, nbins_y, gmem)) {
+      /* Once the bins are down to the tile alignment, more bins can't make
+       * them any smaller.  Give up instead of looping forever, and let the
+       * caller render this batch in sysmem.
+       */
+      if (gmem->bin_w <= screen->info->tile_align_w &&
+          gmem->bin_h <= screen->info->tile_align_h) {
+         gmem->no_fit = true;
+         return;
+      }
       if (nbins_y > nbins_x) {
          nbins_x++;
       } else {
@@ -800,6 +809,19 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       sysmem = true;
    }
 
+   struct fd_gmem_stateobj *gmem = NULL;
+   if (!batch->nondraw && !sysmem) {
+      gmem = lookup_gmem_state(batch, false, false);
+      if (gmem->no_fit && ctx->emit_sysmem_prep) {
+         DBG("%p: %ux%u does not fit in GMEM, rendering in sysmem", batch,
+             pfb->width, pfb->height);
+         fd_screen_lock(ctx->screen);
+         fd_gmem_reference(&gmem, NULL);
+         fd_screen_unlock(ctx->screen);
+         sysmem = true;
+      }
+   }
+
    fd_reset_wfi(batch);
 
    ctx->stats.batch_total++;
@@ -824,7 +846,6 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       trace_end_render_pass(&batch->trace, batch->gmem);
       ctx->stats.batch_sysmem++;
    } else {
-      struct fd_gmem_stateobj *gmem = lookup_gmem_state(batch, false, false);
       batch->gmem_state = gmem;
       trace_render_gmem(&batch->trace, batch->gmem, gmem->nbins_x, gmem->nbins_y,
                         gmem->bin_w, gmem->bin_h);
