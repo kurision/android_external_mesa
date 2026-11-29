@@ -43,6 +43,7 @@
 #include "util/compiler.h"
 #include "util/libsync.h"
 #include "util/os_file.h"
+#include "util/u_debug.h"
 
 #include "main/glconfig.h"
 #include "egl_dri2.h"
@@ -819,6 +820,15 @@ droid_add_configs_for_visuals(_EGLDisplay *disp)
     * (chadversary) testing on Android Nougat, this was good enough to pacify
     * the buggy clients.
     */
+   /* MESA_EGL_MAX_SAMPLES (Android property debug.mesa.egl.max.samples or
+    * vendor.mesa.egl.max.samples): leave out configs with more samples. GPUs
+    * without EXT_multisampled_render_to_texture (Adreno 5xx) pay a full MSAA
+    * render plus resolve for a multisampled window, and some clients (Flutter
+    * Impeller) take a 4x config whenever one is offered, falling back to one
+    * sample only when none is. Unset: all configs, as before.
+    */
+   const int max_samples = (int) debug_get_num_option("MESA_EGL_MAX_SAMPLES", -1);
+
    bool has_rgba = false;
    for (int i = 0; i < ARRAY_SIZE(visuals); i++) {
       /* Only enable BGRA configs when RGBA is not available. BGRA configs are
@@ -836,6 +846,9 @@ droid_add_configs_for_visuals(_EGLDisplay *disp)
          enum pipe_format linear_format =
             util_format_linear(gl_config->color_format);
          if (linear_format != visuals[i].pipe_format)
+            continue;
+
+         if (max_samples >= 0 && gl_config->samples > max_samples)
             continue;
 
          const EGLint surface_type = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
