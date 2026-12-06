@@ -95,12 +95,13 @@ droid_create_image_from_native_buffer(_EGLDisplay *disp,
    img = droid_create_image_from_buffer_info(dri2_dpy, buf->width, buf->height,
                                              &buf_info, &color_info, priv);
 
-   if (!img) {
+   if (!img && buf_info.modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
       /* If dri driver is gallium virgl, real modifier info queried back from
        * CrOS info (and potentially mapper metadata if integrated later) cannot
        * get resolved and the buffer import will fail. Thus the fallback
        * behavior is preserved so that the buffer can be imported without
-       * modifier info as a last resort.
+       * modifier info as a last resort. For UBWC the first byte is metadata,
+       * not a pixel, so importing the same storage as linear is never valid.
        */
       buf_info.modifier = DRM_FORMAT_MOD_INVALID;
       img = droid_create_image_from_buffer_info(
@@ -732,14 +733,15 @@ dri2_create_image_android_native_buffer(_EGLDisplay *disp, _EGLContext *ctx,
    struct dri_image *dri_image =
       droid_create_image_from_native_buffer(disp, buf, buf);
 
-   if (dri_image) {
-#if ANDROID_API_LEVEL >= 26
-      AHardwareBuffer_acquire(ANativeWindowBuffer_getHardwareBuffer(buf));
-#endif
-      return dri2_create_image_from_dri(disp, dri_image);
+   if (!dri_image) {
+      _eglError(EGL_BAD_PARAMETER, "eglCreateImageKHR: invalid Android buffer");
+      return NULL;
    }
 
-   return NULL;
+#if ANDROID_API_LEVEL >= 26
+   AHardwareBuffer_acquire(ANativeWindowBuffer_getHardwareBuffer(buf));
+#endif
+   return dri2_create_image_from_dri(disp, dri_image);
 }
 
 static _EGLImage *
