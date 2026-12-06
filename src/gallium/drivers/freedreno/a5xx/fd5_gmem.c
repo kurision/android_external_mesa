@@ -25,6 +25,21 @@
 #include "fd5_zsa.h"
 
 static void
+emit_ubwc_flags(struct fd_ringbuffer *ring, uint32_t reg,
+                struct fd_resource *rsc, unsigned level, unsigned layer)
+{
+   OUT_PKT4(ring, reg, 4);
+   if (rsc && fd_resource_ubwc_enabled(rsc, level)) {
+      OUT_RELOC(ring, rsc->bo, fd_resource_ubwc_offset(rsc, level, layer), 0, 0);
+      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_PITCH(fdl_ubwc_pitch(&rsc->layout, level)));
+      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(rsc->layout.ubwc_layer_size));
+   } else {
+      for (unsigned i = 0; i < 4; i++)
+         OUT_RING(ring, 0);
+   }
+}
+
+static void
 emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
          struct pipe_surface *bufs, const struct fd_gmem_stateobj *gmem)
 {
@@ -101,14 +116,8 @@ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
                         COND(uint, A5XX_SP_FS_MRT_REG_COLOR_UINT) |
                         COND(srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
 
-      /* when we support UBWC, these would be the system memory
-       * addr/pitch/etc:
-       */
-      OUT_PKT4(ring, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
-      OUT_RING(ring, 0x00000000); /* RB_MRT_FLAG_BUFFER[i].ADDR_LO */
-      OUT_RING(ring, 0x00000000); /* RB_MRT_FLAG_BUFFER[i].ADDR_HI */
-      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_PITCH(0));
-      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(0));
+      emit_ubwc_flags(ring, REG_A5XX_RB_MRT_FLAG_BUFFER(i), !gmem ? rsc : NULL,
+                      rsc ? bufs[i].level : 0, rsc ? bufs[i].first_layer : 0);
    }
 }
 
@@ -275,6 +284,16 @@ patch_draws(struct fd_batch *batch, enum pc_di_vis_cull_mode vismode)
 }
 
 static void
+patch_render_cntl(struct fd_batch *batch, uint32_t flags)
+{
+   for (unsigned i = 0; i < fd_patch_num_elements(&batch->rbrc_patches); i++) {
+      struct fd_cs_patch *patch = fd_patch_element(&batch->rbrc_patches, i);
+      *patch->cs = patch->val | flags;
+   }
+   util_dynarray_clear(&batch->rbrc_patches);
+}
+
+static void
 update_vsc_pipe(struct fd_batch *batch) assert_dt
 {
    struct fd_context *ctx = batch->ctx;
@@ -407,6 +426,7 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
 
    emit_zs(ring, &pfb->zsbuf, batch->gmem_state);
    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, batch->gmem_state);
+   patch_render_cntl(batch, 0);
 
    /* Enable stream output for the first pass (likely the binning). */
    OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
@@ -566,6 +586,12 @@ fd5_emit_tile_mem2gmem(struct fd_batch *batch, const struct fd_tile *tile)
    emit_msaa(ring, pfb->samples);
 
    if (fd_gmem_needs_restore(batch, tile, FD_BUFFER_COLOR)) {
+      uint32_t flags = fd5_ubwc_mrt_flags(pfb);
+      if (flags) {
+         OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
+         OUT_RING(ring, flags);
+      }
+
       unsigned i;
       for (i = 0; i < pfb->nr_cbufs; i++) {
          if (!pfb->cbufs[i].texture)
@@ -574,6 +600,12 @@ fd5_emit_tile_mem2gmem(struct fd_batch *batch, const struct fd_tile *tile)
             continue;
          emit_mem2gmem_surf(batch, gmem->cbuf_base[i], &pfb->cbufs[i],
                             BLIT_MRT0 + i);
+      }
+
+      /* Depth and stencil restore alias the linear source to MRT0. */
+      if (flags) {
+         OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
+         OUT_RING(ring, 0);
       }
    }
 
@@ -630,17 +662,13 @@ emit_gmem2mem_surf(struct fd_batch *batch, uint32_t base,
 
    assert(psurf->first_layer == psurf->last_layer);
 
-   OUT_PKT4(ring, REG_A5XX_RB_BLIT_FLAG_DST, 4);
-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_LO */
-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_HI */
-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_PITCH */
-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_ARRAY_PITCH */
+   bool ubwc = fd_resource_ubwc_enabled(rsc, psurf->level);
+   emit_ubwc_flags(ring, REG_A5XX_RB_BLIT_FLAG_DST, rsc, psurf->level, psurf->first_layer);
 
    tiled = fd_resource_tile_mode(psurf->texture, psurf->level);
 
    OUT_PKT4(ring, REG_A5XX_RB_RESOLVE_CNTL_3, 5);
-   OUT_RING(ring, 0x00000004 | /* XXX RB_RESOLVE_CNTL_3 */
-                     COND(tiled, A5XX_RB_RESOLVE_CNTL_3_TILED));
+   OUT_RING(ring, ubwc ? 0xf : (0x4 | COND(tiled, A5XX_RB_RESOLVE_CNTL_3_TILED)));
    OUT_RELOC(ring, rsc->bo, offset, 0, 0); /* RB_BLIT_DST_LO/HI */
    OUT_RING(ring, A5XX_RB_BLIT_DST_PITCH(pitch));
    OUT_RING(ring, A5XX_RB_BLIT_DST_ARRAY_PITCH(fd_resource_layer_stride(rsc, psurf->level)));
@@ -759,13 +787,18 @@ fd5_emit_sysmem_prep(struct fd_batch *batch) assert_dt
 
    patch_draws(batch, IGNORE_VISIBILITY);
 
+   /* System-memory rendering reads and writes the flags plane. GMEM keeps
+    * the original draw state and handles flags during load and store.
+    */
+   patch_render_cntl(batch, fd5_ubwc_mrt_flags(pfb));
+
    emit_zs(ring, &pfb->zsbuf, NULL);
    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, NULL);
    emit_msaa(ring, pfb->samples);
 }
 
 static void
-fd5_emit_sysmem_fini(struct fd_batch *batch)
+fd5_emit_sysmem_fini(struct fd_batch *batch) assert_dt
 {
    struct fd_ringbuffer *ring = batch->gmem;
 
@@ -776,6 +809,16 @@ fd5_emit_sysmem_fini(struct fd_batch *batch)
 
    fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
    fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
+
+   if (!batch->nondraw && fd5_ubwc_mrt_flags(&batch->framebuffer)) {
+      /* A later batch can use an MRT as an uncompressed blit source before
+       * executing any draw state. Drain the compressed writes before clearing
+       * the flag enables so that they cannot leak into that batch.
+       */
+      fd_wfi(batch, ring);
+      OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
+      OUT_RING(ring, 0);
+   }
 }
 
 void

@@ -317,6 +317,8 @@ const char *fdl_tile_mode_desc(const struct fdl_layout *layout, int level);
 void fdl_layout_buffer(struct fdl_layout *layout, uint32_t size);
 
 void fdl5_layout_image(struct fdl_layout *layout, const struct fdl_image_params *params);
+bool fdl5_layout_ubwc_rgba8888(struct fdl_layout *layout,
+                             const struct fdl_image_params *params);
 bool fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
                        const struct fdl_image_params *params,
                        const struct fdl_explicit_layout *explicit_layout);

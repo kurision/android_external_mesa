@@ -93,6 +93,10 @@ virtio_pipe_get_param(struct fd_pipe *pipe, enum fd_param_id param,
    case FD_HIGHEST_BANK_BIT:
       *value = virtio_dev->vdrm->caps.u.msm.highest_bank_bit;
       return 0;
+   case FD_UBWC_SWIZZLE:
+      return query_param(pipe, MSM_PARAM_UBWC_SWIZZLE, value);
+   case FD_MACROTILE_MODE:
+      return query_param(pipe, MSM_PARAM_MACROTILE_MODE, value);
    default:
       ERROR_MSG("invalid param id: %d", param);
       return -1;

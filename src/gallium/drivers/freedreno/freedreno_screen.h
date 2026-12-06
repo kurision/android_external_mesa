@@ -64,6 +64,7 @@ struct fd_screen {
 
    uint64_t uche_trap_base;
    uint32_t highest_bank_bit;
+   bool supports_a506_ubwc;
 
    const struct fd_dev_id *dev_id;
    uint8_t gen;      /* GPU (major) generation */

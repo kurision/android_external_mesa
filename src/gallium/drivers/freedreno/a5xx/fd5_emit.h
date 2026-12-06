@@ -17,6 +17,7 @@
 #include "fd5_screen.h"
 #include "freedreno_batch.h"
 #include "freedreno_context.h"
+#include "freedreno_resource.h"
 #include "ir3_gallium.h"
 
 struct fd_ringbuffer;
@@ -170,22 +171,33 @@ fd5_emit_blit(struct fd_batch *batch, struct fd_ringbuffer *ring)
    emit_marker5(ring, 7);
 }
 
+static inline uint32_t
+fd5_ubwc_mrt_flags(const struct pipe_framebuffer_state *pfb)
+{
+   uint32_t mask = 0;
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+      const struct pipe_surface *surf = &pfb->cbufs[i];
+      if (surf->texture &&
+          fd_resource_ubwc_enabled(fd_resource(surf->texture), surf->level))
+         mask |= BIT(i);
+   }
+   return A5XX_RB_RENDER_CNTL_FLAG_MRTS(mask) | A5XX_RB_RENDER_CNTL_FLAG_MRTS2(mask);
+}
+
 static inline void
 fd5_emit_render_cntl(struct fd_context *ctx, bool blit, bool binning) assert_dt
 {
    struct fd_ringbuffer *ring =
       binning ? ctx->batch->binning : ctx->batch->draw;
 
-   /* TODO eventually this partially depends on the pfb state, ie.
-    * which of the cbuf(s)/zsbuf has an UBWC flag buffer.. that part
-    * we could probably cache and just regenerate if framebuffer
-    * state is dirty (or something like that)..
-    */
+   uint32_t value = COND(binning, A5XX_RB_RENDER_CNTL_BINNING_PASS) |
+                    COND(binning, A5XX_RB_RENDER_CNTL_DISABLE_COLOR_PIPE) |
+                    COND(!blit, 0x8);
    OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
-   OUT_RING(ring, 0x00000000 | /* RB_RENDER_CNTL */
-                     COND(binning, A5XX_RB_RENDER_CNTL_BINNING_PASS) |
-                     COND(binning, A5XX_RB_RENDER_CNTL_DISABLE_COLOR_PIPE) |
-                     COND(!blit, 0x8));
+   if (!binning && fd5_ubwc_mrt_flags(&ctx->batch->framebuffer))
+      OUT_RINGP(ring, value, &ctx->batch->rbrc_patches);
+   else
+      OUT_RING(ring, value);
 
    OUT_PKT4(ring, REG_A5XX_GRAS_SC_CNTL, 1);
    OUT_RING(ring, 0x00000008 | /* GRAS_SC_CNTL */

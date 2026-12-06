@@ -1602,7 +1602,15 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
 
    rsc->internal_format = tmpl->format;
 
-   if (tmpl->target == PIPE_BUFFER) {
+   if (screen->gpu_id == 506 && handle->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+      struct fdl_image_params params = fd_image_params(prsc, true, 0, 0);
+      if (!screen->supports_a506_ubwc || prsc->target != PIPE_TEXTURE_2D ||
+          handle->type != WINSYS_HANDLE_TYPE_FD || handle->offset != 0 ||
+          !fdl5_layout_ubwc_rgba8888(&rsc->layout, &params) ||
+          rsc->layout.size >= (1u << 26) ||
+          rsc->layout.size > fd_bo_size(rsc->bo))
+         goto fail;
+   } else if (tmpl->target == PIPE_BUFFER) {
       fdl_layout_buffer(&rsc->layout, tmpl->width0);
    } else if (!screen->layout_resource_for_handle(rsc, handle)) {
       if (FD_DBG(LAYOUT))

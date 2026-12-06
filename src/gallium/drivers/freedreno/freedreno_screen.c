@@ -813,11 +813,25 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
 }
 
 static bool
+supports_a506_ubwc(struct fd_pipe *pipe)
+{
+   uint64_t swizzle, macrotile;
+
+   /* UBWC 1.0 enables all three bank swizzles and uses four-channel macrotiles. */
+   return !fd_pipe_get_param(pipe, FD_UBWC_SWIZZLE, &swizzle) && swizzle == 0x7 &&
+          !fd_pipe_get_param(pipe, FD_MACROTILE_MODE, &macrotile) &&
+          macrotile == FDL_MACROTILE_4_CHANNEL;
+}
+
+static bool
 is_format_supported(struct pipe_screen *pscreen,
                     enum pipe_format format,
                     uint64_t modifier)
 {
    struct fd_screen *screen = fd_screen(pscreen);
+   if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+       format == PIPE_FORMAT_R8G8B8A8_UNORM && screen->supports_a506_ubwc)
+      return true;
    if (screen->is_format_supported)
       return screen->is_format_supported(pscreen, format, modifier);
    return modifier == DRM_FORMAT_MOD_LINEAR;
@@ -1094,9 +1108,10 @@ fd_screen_create(int fd,
    screen->dev_info = info;
    screen->info = &screen->dev_info;
 
-   if (fd_pipe_get_param(screen->pipe, FD_HIGHEST_BANK_BIT, &val) || !val)
-      val = screen->info->highest_bank_bit;
-   screen->highest_bank_bit = val;
+   const bool has_hbb = !fd_pipe_get_param(screen->pipe, FD_HIGHEST_BANK_BIT, &val) && val;
+   screen->highest_bank_bit = has_hbb ? val : screen->info->highest_bank_bit;
+   screen->supports_a506_ubwc = screen->gpu_id == 506 && has_hbb && val == 14 &&
+                              supports_a506_ubwc(screen->pipe);
 
    switch (screen->gen) {
    case 2:

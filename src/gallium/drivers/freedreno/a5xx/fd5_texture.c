@@ -208,6 +208,13 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
       break;
    }
 
+   if (fd_resource_ubwc_enabled(rsc, lvl)) {
+      /* A5xx derives the color-plane address from the flags-plane base. */
+      so->offset = fd_resource_ubwc_offset(rsc, lvl, 0);
+      so->texconst3 = A5XX_TEX_CONST_3_ARRAY_PITCH(rsc->layout.size) |
+                      A5XX_TEX_CONST_3_TILE_ALL | A5XX_TEX_CONST_3_FLAG;
+   }
+
    return &so->base;
 }
 

@@ -9,7 +9,57 @@
 
 #include <stdio.h>
 
+#include "fd5_hw.h"
 #include "freedreno_layout.h"
+
+bool
+fdl5_layout_ubwc_rgba8888(struct fdl_layout *layout,
+                       const struct fdl_image_params *params)
+{
+   if (params->format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       params->nr_samples != 1 || params->mip_levels != 1 ||
+       params->depth0 != 1 || params->array_size != 1 || params->is_3d ||
+       params->width0 == 0 || params->height0 == 0 ||
+       params->width0 > 16384 || params->height0 > 16384)
+      return false;
+
+   *layout = (struct fdl_layout) {
+      .ubwc = true,
+      .layer_first = true,
+      .tile_all = true,
+      .tile_mode = TILE5_3,
+      .cpp = 4,
+      .cpp_shift = 2,
+      .width0 = params->width0,
+      .height0 = params->height0,
+      .depth0 = 1,
+      .mip_levels = 1,
+      .nr_samples = 1,
+      .format = params->format,
+      .base_align = UBWC_PLANE_SIZE_ALIGNMENT,
+   };
+   fdl_set_pitchalign(layout, 8);
+
+   /* The DRM modifier starts with the flags plane. Each flag covers
+    * 16x4 RGBA pixels, with flags arranged in 64x16 macrotiles.
+    */
+   layout->ubwc_width0 = DIV_ROUND_UP(params->width0, 16);
+   uint32_t flags_pitch = fdl_ubwc_pitch(layout, 0);
+   uint32_t flags_rows = align(DIV_ROUND_UP(params->height0, 4), 16);
+   uint32_t flags_size = align(flags_pitch * flags_rows, UBWC_PLANE_SIZE_ALIGNMENT);
+   uint32_t color_size =
+      align(layout->pitch0 * align(params->height0, 16), UBWC_PLANE_SIZE_ALIGNMENT);
+
+   layout->ubwc_slices[0].size0 = flags_size;
+   layout->slices[0] = (struct fdl_slice) {
+      .offset = flags_size,
+      .size0 = color_size,
+   };
+   layout->ubwc_layer_size = flags_size;
+   layout->layer_size = color_size;
+   layout->size = flags_size + color_size;
+   return true;
+}
 
 void
 fdl5_layout_image(struct fdl_layout *layout, const struct fdl_image_params *params)

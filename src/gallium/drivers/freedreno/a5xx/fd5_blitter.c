@@ -178,6 +178,29 @@ fd5_ifmt(enum a5xx_color_fmt fmt)
 }
 
 static bool
+can_do_ubwc_blit(const struct pipe_blit_info *info)
+{
+   const struct pipe_resource *src = info->src.resource;
+   const struct pipe_resource *dst = info->dst.resource;
+   const struct pipe_box *sbox = &info->src.box;
+   const struct pipe_box *dbox = &info->dst.box;
+
+   /* Only a whole-image RGBA8 copy between linear and UBWC has a verified
+    * 2D path. Let the shader blitter handle other transfers.
+    */
+   return src->target == PIPE_TEXTURE_2D && dst->target == PIPE_TEXTURE_2D &&
+          info->src.format == PIPE_FORMAT_R8G8B8A8_UNORM &&
+          info->dst.format == info->src.format && src->format == info->src.format &&
+          dst->format == info->dst.format && !info->src.level && !info->dst.level &&
+          !sbox->x && !sbox->y && !sbox->z && !dbox->x && !dbox->y && !dbox->z &&
+          sbox->depth == 1 && dbox->depth == 1 &&
+          sbox->width == src->width0 && sbox->height == src->height0 &&
+          dbox->width == dst->width0 && dbox->height == dst->height0 &&
+          (fd_resource_tile_mode(info->src.resource, 0) == TILE5_LINEAR ||
+           fd_resource_tile_mode(info->dst.resource, 0) == TILE5_LINEAR);
+}
+
+static bool
 can_do_blit(const struct pipe_blit_info *info)
 {
    /* I think we can do scaling, but not in z dimension since that would
@@ -238,6 +261,10 @@ can_do_blit(const struct pipe_blit_info *info)
 
    if (info->mask != util_format_get_mask(info->dst.format))
       return false;
+
+   if (fd_resource_ubwc_enabled(fd_resource(info->src.resource), info->src.level) ||
+       fd_resource_ubwc_enabled(fd_resource(info->dst.resource), info->dst.level))
+      return can_do_ubwc_blit(info);
 
    return true;
 }
@@ -415,6 +442,21 @@ emit_blit_buffer(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
 }
 
 static void
+emit_2d_flags(struct fd_ringbuffer *ring, struct fd_resource *rsc,
+              unsigned level, unsigned layer, unsigned reg)
+{
+   const bool ubwc = fd_resource_ubwc_enabled(rsc, level);
+   OUT_PKT4(ring, reg, 3);
+   if (ubwc)
+      OUT_RELOC(ring, rsc->bo, fd_resource_ubwc_offset(rsc, level, layer), 0, 0);
+   else {
+      OUT_RING(ring, 0);
+      OUT_RING(ring, 0);
+   }
+   OUT_RING(ring, ubwc ? A5XX_RB_2D_SRC_FLAGS_PITCH(fdl_ubwc_pitch(&rsc->layout, level)) : 0);
+}
+
+static void
 emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
 {
    const struct pipe_box *sbox = &info->src.box;
@@ -430,6 +472,8 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
 
    src = fd_resource(info->src.resource);
    dst = fd_resource(info->dst.resource);
+   const bool src_ubwc = fd_resource_ubwc_enabled(src, info->src.level);
+   const bool dst_ubwc = fd_resource_ubwc_enabled(dst, info->dst.level);
 
    sfmt = fd5_pipe2color(info->src.format);
    dfmt = fd5_pipe2color(info->dst.format);
@@ -488,6 +532,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
       OUT_RING(ring, A5XX_RB_2D_SRC_INFO_COLOR_FORMAT(sfmt) |
                         A5XX_RB_2D_SRC_INFO_TILE_MODE(stile) |
                         A5XX_RB_2D_SRC_INFO_COLOR_SWAP(sswap) |
+                        COND(src_ubwc, A5XX_RB_2D_SRC_INFO_FLAGS) |
                         COND(ssrgb, A5XX_RB_2D_SRC_INFO_SRGB));
       OUT_RELOC(ring, src->bo, soff, 0, 0); /* RB_2D_SRC_LO/HI */
       OUT_RING(ring, A5XX_RB_2D_SRC_SIZE_PITCH(spitch) |
@@ -502,6 +547,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
       OUT_RING(ring, A5XX_GRAS_2D_SRC_INFO_COLOR_FORMAT(sfmt) |
                         A5XX_GRAS_2D_SRC_INFO_TILE_MODE(stile) |
                         A5XX_GRAS_2D_SRC_INFO_COLOR_SWAP(sswap) |
+                        COND(src_ubwc, A5XX_RB_2D_SRC_INFO_FLAGS) |
                         COND(ssrgb, A5XX_GRAS_2D_SRC_INFO_SRGB));
 
       /*
@@ -511,6 +557,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
       OUT_RING(ring, A5XX_RB_2D_DST_INFO_COLOR_FORMAT(dfmt) |
                         A5XX_RB_2D_DST_INFO_TILE_MODE(dtile) |
                         A5XX_RB_2D_DST_INFO_COLOR_SWAP(dswap) |
+                        COND(dst_ubwc, A5XX_RB_2D_DST_INFO_FLAGS) |
                         COND(dsrgb, A5XX_RB_2D_DST_INFO_SRGB));
       OUT_RELOC(ring, dst->bo, doff, 0, 0); /* RB_2D_DST_LO/HI */
       OUT_RING(ring, A5XX_RB_2D_DST_SIZE_PITCH(dpitch) |
@@ -525,7 +572,13 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
       OUT_RING(ring, A5XX_GRAS_2D_DST_INFO_COLOR_FORMAT(dfmt) |
                         A5XX_GRAS_2D_DST_INFO_TILE_MODE(dtile) |
                         A5XX_GRAS_2D_DST_INFO_COLOR_SWAP(dswap) |
+                        COND(dst_ubwc, A5XX_RB_2D_DST_INFO_FLAGS) |
                         COND(dsrgb, A5XX_GRAS_2D_DST_INFO_SRGB));
+
+      if (src_ubwc || dst_ubwc) {
+         emit_2d_flags(ring, src, info->src.level, sbox->z + i, REG_A5XX_RB_2D_SRC_FLAGS);
+         emit_2d_flags(ring, dst, info->dst.level, dbox->z + i, REG_A5XX_RB_2D_DST_FLAGS);
+      }
 
       OUT_PKT4(ring, REG_A5XX_TPL1_A2D_SRC_TEXTURE_INFO, 5);
       OUT_RING(ring, A5XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT(sfmt) |
@@ -559,7 +612,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
        * Blit command:
        */
       OUT_PKT7(ring, CP_BLIT, 5);
-      OUT_RING(ring, CP_BLIT_0_OP(BLIT_OP_SCALE));
+      OUT_RING(ring, CP_BLIT_0_OP(src_ubwc ? BLIT_OP_COPY : BLIT_OP_SCALE));
       OUT_RING(ring, CP_BLIT_1_SRC_X1(sx1) | CP_BLIT_1_SRC_Y1(sy1));
       OUT_RING(ring, CP_BLIT_2_SRC_X2(sx2) | CP_BLIT_2_SRC_Y2(sy2));
       OUT_RING(ring, CP_BLIT_3_DST_X1(dx1) | CP_BLIT_3_DST_Y1(dy1));

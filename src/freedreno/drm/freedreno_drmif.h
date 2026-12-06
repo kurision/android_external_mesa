@@ -49,6 +49,8 @@ enum fd_param_id {
    FD_VA_SIZE,       /* GPU virtual address size */
    FD_UCHE_TRAP_BASE,
    FD_HIGHEST_BANK_BIT,
+   FD_UBWC_SWIZZLE,
+   FD_MACROTILE_MODE,
 };
 
 /**

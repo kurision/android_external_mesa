@@ -80,10 +80,54 @@ static const struct testcase testcases[] = {
    },
 };
 
+static bool
+test_ubwc_rgba8888(void)
+{
+   struct fdl_image_params params = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 800,
+      .height0 = 1280,
+      .depth0 = 1,
+      .mip_levels = 1,
+      .array_size = 1,
+      .nr_samples = 1,
+   };
+   struct fdl_layout layout;
+
+   if (!fdl5_layout_ubwc_rgba8888(&layout, &params) ||
+       !fdl_ubwc_enabled(&layout, 0) ||
+       fdl_pitch(&layout, 0) != 3328 ||
+       fdl_ubwc_pitch(&layout, 0) != 64 ||
+       fdl_ubwc_offset(&layout, 0, 0) != 0 ||
+       fdl_surface_offset(&layout, 0, 0) != 0x5000 ||
+       layout.size != 0x415000) {
+      fprintf(stderr, "UBWC RGBA8888 panel layout mismatch\n");
+      return false;
+   }
+
+   params.width0 = 1041;
+   params.height0 = 129;
+   if (!fdl5_layout_ubwc_rgba8888(&layout, &params) ||
+       fdl_pitch(&layout, 0) != 4352 ||
+       fdl_ubwc_pitch(&layout, 0) != 128 ||
+       fdl_surface_offset(&layout, 0, 0) != 0x2000 ||
+       layout.size != 0x9b000) {
+      fprintf(stderr, "UBWC RGBA8888 macrotile boundary layout mismatch\n");
+      return false;
+   }
+
+   params.nr_samples = 4;
+   if (fdl5_layout_ubwc_rgba8888(&layout, &params)) {
+      fprintf(stderr, "Unexpected UBWC RGBA8888 multisample support\n");
+      return false;
+   }
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
-   int ret = 0;
+   int ret = !test_ubwc_rgba8888();
 
    struct fd_dev_id a540_dev_id = {
       .gpu_id = 540,

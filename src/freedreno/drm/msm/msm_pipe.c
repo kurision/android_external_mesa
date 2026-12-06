@@ -75,6 +75,10 @@ msm_pipe_get_param(struct fd_pipe *pipe, enum fd_param_id param,
       return query_param(pipe, MSM_PARAM_UCHE_TRAP_BASE, value);
    case FD_HIGHEST_BANK_BIT:
       return query_param(pipe, MSM_PARAM_HIGHEST_BANK_BIT, value);
+   case FD_UBWC_SWIZZLE:
+      return query_param(pipe, MSM_PARAM_UBWC_SWIZZLE, value);
+   case FD_MACROTILE_MODE:
+      return query_param(pipe, MSM_PARAM_MACROTILE_MODE, value);
    default:
       ERROR_MSG("invalid param id: %d", param);
       return -1;

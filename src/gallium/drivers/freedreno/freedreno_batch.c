@@ -121,14 +121,11 @@ fd_batch_create(struct fd_context *ctx, bool nondraw)
 
    batch->draw_patches = UTIL_DYNARRAY_INIT;
    batch->fb_read_patches = UTIL_DYNARRAY_INIT;
+   batch->rbrc_patches = UTIL_DYNARRAY_INIT;
 
    if (is_a2xx(ctx->screen)) {
       batch->shader_patches = UTIL_DYNARRAY_INIT;
       batch->gmem_patches = UTIL_DYNARRAY_INIT;
-   }
-
-   if (is_a3xx(ctx->screen)) {
-      batch->rbrc_patches = UTIL_DYNARRAY_INIT;
    }
 
    batch->samples = UTIL_DYNARRAY_INIT;
@@ -291,14 +288,12 @@ __fd_batch_destroy_locked(struct fd_batch *batch)
 
    util_dynarray_fini(&batch->draw_patches);
    util_dynarray_fini(&(batch->fb_read_patches));
+   util_dynarray_fini(&batch->rbrc_patches);
 
    if (is_a2xx(batch->ctx->screen)) {
       util_dynarray_fini(&batch->shader_patches);
       util_dynarray_fini(&batch->gmem_patches);
    }
-
-   if (is_a3xx(batch->ctx->screen))
-      util_dynarray_fini(&batch->rbrc_patches);
 
    while (batch->samples.size > 0) {
       struct fd_hw_sample *samp =
