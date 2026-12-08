@@ -92,7 +92,7 @@ flush_submit_list(struct list_head *submit_list)
       req.fence_fd = fd_submit->in_fence_fd;
    }
 
-   if (pipe->no_implicit_sync) {
+   if (fd_submit->no_implicit_sync) {
       req.flags |= MSM_SUBMIT_NO_IMPLICIT;
    }
 

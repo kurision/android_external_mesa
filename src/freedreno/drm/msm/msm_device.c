@@ -12,6 +12,12 @@
 
 #include "msm_priv.h"
 
+#include "util/detect_os.h"
+#include "util/u_queue.h"
+#if DETECT_OS_ANDROID
+#include <sys/system_properties.h>
+#endif
+
 static void
 msm_device_destroy(struct fd_device *dev)
 {
@@ -44,6 +50,23 @@ msm_device_new(int fd, drmVersionPtr version)
    dev = &msm_dev->base;
    dev->funcs = &funcs;
    dev->version = version->version_minor;
+
+#if DETECT_OS_ANDROID
+   /* Opt-in async submit thread (removed for msm upstream once drm/sched made
+    * the submit ioctl non-blocking). On slow in-order cores the ioctl itself is
+    * costly, and it runs under dev->submit_lock, which all contexts of the
+    * process share: with two GL threads (HWUI + WebView's GPU thread) one
+    * thread waits for the other's kernel submit. The thread moves the ioctl
+    * off the GL threads and out of the lock.
+    */
+   char prop[PROP_VALUE_MAX];
+   if (version->version_minor >= FD_VERSION_SOFTPIN &&
+       __system_property_get("vendor.mesa.msm.threaded_submit", prop) == 1 &&
+       prop[0] == '1') {
+      /* Short name: the thread's comm is "<process>:sq0". */
+      util_queue_init(&dev->submit_queue, "sq", 8, 1, 0, NULL);
+   }
+#endif
 
    if (version->version_minor >= FD_VERSION_CACHED_COHERENT) {
       /* The kernel is new enough to support MSM_BO_CACHED_COHERENT,

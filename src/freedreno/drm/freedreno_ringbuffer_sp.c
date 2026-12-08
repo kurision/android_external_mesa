@@ -291,6 +291,8 @@ flush_deferred_submits(struct fd_device *dev)
 
    struct util_queue_fence *fence = &fd_submit->out_fence->ready;
 
+   fd_submit->no_implicit_sync = submit->pipe->no_implicit_sync;
+
    DEBUG_MSG("enqueue: %u", submit->fence);
 
    if (fd_device_threaded_submit(submit->pipe->dev)) {

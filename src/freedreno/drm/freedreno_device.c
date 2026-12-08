@@ -167,6 +167,18 @@ fd_device_open(void)
    return dev;
 }
 
+/**
+ * Wait until the submit thread (if any) has executed and cleaned up every
+ * submit queued so far. Owners of a device reference call this before they
+ * drop it, so that the last reference is never dropped by the submit thread.
+ */
+void
+fd_device_drain_submits(struct fd_device *dev)
+{
+   if (fd_device_threaded_submit(dev))
+      util_queue_finish(&dev->submit_queue);
+}
+
 struct fd_device *
 fd_device_ref(struct fd_device *dev)
 {
@@ -177,6 +189,13 @@ fd_device_ref(struct fd_device *dev)
 void
 fd_device_purge(struct fd_device *dev)
 {
+   /* Let the submit thread finish (and clean up) everything queued while the
+    * caller still holds its reference: a queued submit holds a device
+    * reference too, and if the thread dropped the last one it would destroy
+    * its own queue.
+    */
+   fd_device_drain_submits(dev);
+
    fd_bo_cache_cleanup(&dev->bo_cache, 0);
    fd_bo_cache_cleanup(&dev->ring_cache, 0);
 }

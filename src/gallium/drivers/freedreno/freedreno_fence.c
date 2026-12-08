@@ -369,6 +369,10 @@ DBG("fence=%p, fence->fence=%p", fence, fence->fence);
    if (fence->syncobj) {
       int drm_fd = fd_device_fd(fence->screen->dev);
       assert(fence->use_fence_fd);
+      /* With the submit thread, the fence fd only exists once the submit
+       * has reached the kernel:
+       */
+      fd_fence_flush(submit_fence);
       drmSyncobjImportSyncFile(drm_fd, fence->syncobj, submit_fence->fence_fd);
    }
 }

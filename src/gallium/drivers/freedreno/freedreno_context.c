@@ -438,9 +438,12 @@ fd_context_destroy(struct pipe_context *pctx)
       fd_bo_del(ctx->vsc_pipe_bo[i]);
    }
 
-   fd_device_del(ctx->dev);
+   /* Purge (which drains queued submits) while the context still holds its
+    * device reference:
+    */
    fd_pipe_purge(ctx->pipe);
    fd_pipe_del(ctx->pipe);
+   fd_device_del(ctx->dev);
 
    simple_mtx_destroy(&ctx->gmem_lock);
 

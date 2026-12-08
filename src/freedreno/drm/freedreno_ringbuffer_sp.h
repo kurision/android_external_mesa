@@ -30,6 +30,12 @@ typedef int (*flush_submit_list_fn)(struct list_head *submit_list);
 struct fd_submit_sp {
    struct fd_submit base;
 
+   /* pipe->no_implicit_sync when the submit was queued for the kernel: a
+    * later submit on the pipe must not change the policy of one that the
+    * submit thread has not executed yet.
+    */
+   bool no_implicit_sync;
+
    DECLARE_ARRAY(struct fd_bo *, bos);
 
    /* Keep a separate table of sub-alloc BOs.. the backing objects are

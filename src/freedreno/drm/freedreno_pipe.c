@@ -143,6 +143,12 @@ fd_pipe_purge(struct fd_pipe *pipe)
       fd_fence_del(unflushed_fence);
    }
 
+   /* The flush above only waits until the submit thread has run the ioctl;
+    * its cleanup (which drops the submit's pipe and device references) may
+    * still be pending:
+    */
+   fd_device_drain_submits(dev);
+
    if (pipe->funcs->finish)
       pipe->funcs->finish(pipe);
 }
