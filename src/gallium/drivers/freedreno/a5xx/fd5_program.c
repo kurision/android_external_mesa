@@ -70,6 +70,23 @@ fd5_emit_shader_obj(struct fd_context *ctx, struct fd_ringbuffer *ring,
 {
    struct fd_screen *screen = ctx->screen;
 
+   /* A shader without private memory needs no pvtmem state: emit zeros
+    * without taking the screen lock. Since pvtmem moved to the screen, every
+    * program emit took the global screen lock, so the two GL threads of a
+    * WebView app (HWUI and Chromium's GPU thread) waited on each other here.
+    * This is what a context without pvtmem shaders emitted before that move.
+    */
+   if (so->pvtmem_size == 0) {
+      OUT_PKT4(ring, shader_obj_reg, 6);
+      OUT_RELOC(ring, so->bo, 0, 0, 0); /* SP_VS_OBJ_START */
+      OUT_RING(ring, A5XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(0) |
+                     A5XX_SP_VS_PVT_MEM_PARAM_HWSTACKOFFSET(0));
+      OUT_RING(ring, 0); /* SP_xS_PVT_MEM_ADDR */
+      OUT_RING(ring, 0);
+      OUT_RING(ring, A5XX_SP_VS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0));
+      return;
+   }
+
    fd_screen_lock(screen);
    ir3_get_private_mem(screen, so);
 
