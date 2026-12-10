@@ -156,5 +156,7 @@ void fd_autotune_fini(struct fd_autotune *at);
 struct fd_batch;
 bool fd_autotune_use_bypass(struct fd_autotune *at,
                             struct fd_batch *batch) assert_dt;
+int64_t fd_autotune_samples_passed(struct fd_autotune *at,
+                                   struct fd_batch *batch) assert_dt;
 
 #endif /* FREEDRENO_AUTOTUNE_H */

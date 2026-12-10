@@ -751,6 +751,13 @@ flush_ring(struct fd_batch *batch)
    }
 }
 
+/* 0 = off, -1 = no draw limit (debug.mesa.fd.a506.restore.max.draws on Android) */
+DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_draws, "FD_A506_RESTORE_MAX_DRAWS", 16)
+/* Samples the render target's earlier batches wrote, in percent of the target
+ * area; -1 = no limit (debug.mesa.fd.a506.restore.max.samples on Android)
+ */
+DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_samples, "FD_A506_RESTORE_MAX_SAMPLES", 300)
+
 void
 fd_gmem_render_tiles(struct fd_batch *batch)
 {
@@ -784,6 +791,30 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       /* For ARB_framebuffer_no_attachments: */
       if ((pfb->nr_cbufs == 0) && !pfb->zsbuf.texture) {
          sysmem = true;
+      }
+   }
+
+   /* A506: a batch that has to restore its colour target moves that area
+    * through memory twice in GMEM mode (restore + resolve). Rendering it
+    * directly is cheaper while the batch writes little: about three
+    * full-target layers is where GMEM wins. The draw count does not show
+    * that (16 small draws and 16 full-target ones look the same), so the
+    * decision uses the samples this render target's earlier batches wrote.
+    * Batches that clear, or restore depth/stencil, keep the existing choice.
+    */
+   if (!sysmem && ctx->emit_sysmem_prep && ctx->screen->gpu_id == 506 &&
+       (batch->restore & FD_BUFFER_COLOR) &&
+       !(batch->restore & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
+       !batch->cleared && pfb->samples <= 1 && !FD_DBG(GMEM)) {
+      int64_t max_draws = debug_get_option_a506_restore_max_draws();
+      if (max_draws < 0 || batch->num_draws <= max_draws) {
+         int64_t samples = fd_autotune_samples_passed(&ctx->autotune, batch);
+         int64_t max_samples = debug_get_option_a506_restore_max_samples();
+         uint64_t area = (uint64_t)pfb->width * pfb->height;
+
+         if (samples < 0 || max_samples < 0 ||
+             (uint64_t)samples * 100 <= (uint64_t)max_samples * area)
+            sysmem = true;
       }
    }
 

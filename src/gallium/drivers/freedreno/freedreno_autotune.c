@@ -160,6 +160,34 @@ fallback_use_bypass(struct fd_batch *batch)
  * A magic 8-ball that tells the gmem code whether we should do bypass mode
  * for moar fps.
  */
+/**
+ * For gens that only use the history for some batches (a5xx): give the batch
+ * a result slot (the gen's gmem code then records its samples-passed) and
+ * return the average samples-passed of the earlier batches on the same
+ * render target, or -1 without history.
+ */
+int64_t
+fd_autotune_samples_passed(struct fd_autotune *at, struct fd_batch *batch)
+{
+   process_results(at);
+
+   struct fd_batch_history *history = get_history(at, batch);
+   if (!history)
+      return -1;
+
+   batch->autotune_result = get_result(at, history);
+   batch->autotune_result->cost = batch->cost;
+
+   if (!history->num_results)
+      return -1;
+
+   uint64_t total = 0;
+   list_for_each_entry (struct fd_batch_result, result, &history->results, node)
+      total += result->samples_passed;
+
+   return total / history->num_results;
+}
+
 bool
 fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
 {
