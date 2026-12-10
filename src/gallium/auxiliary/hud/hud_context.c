@@ -2051,8 +2051,14 @@ hud_create(struct cso_context *cso, struct hud_context *share,
       else
          default_period_ms = 500;
    }
-   const char *env = debug_get_option("GALLIUM_HUD",
-      emulate_libgl_show_fps ? "stdout,fps" : NULL);
+   /* Own the value: on Android, os_get_option() returns one thread-local
+    * buffer that every later lookup overwrites (also for unset properties),
+    * and the option lookups below and in hud_parse_env_var() run before the
+    * value is parsed.
+    */
+   char *env = os_get_option_dup("GALLIUM_HUD");
+   if (!env && emulate_libgl_show_fps)
+      env = strdup("stdout,fps");
 #if DETECT_OS_POSIX
    unsigned signo = debug_get_num_option("GALLIUM_HUD_TOGGLE_SIGNAL", 0);
    static bool sig_handled = false;
@@ -2072,21 +2078,27 @@ hud_create(struct cso_context *cso, struct hud_context *share,
       hud_rotate = 0;
    }
 
-   if (!env || !*env)
+   if (!env || !*env) {
+      free(env);
       return NULL;
+   }
 
    if (strcmp(env, "help") == 0) {
       print_help(screen);
+      free(env);
       return NULL;
    }
 
    hud = CALLOC_STRUCT(hud_context);
-   if (!hud)
+   if (!hud) {
+      free(env);
       return NULL;
+   }
 
    /* font (the context is only used for the texture upload) */
    if (!util_font_create(cso->pipe, UTIL_FONT_FIXED_8X13, &hud->font)) {
       FREE(hud);
+      free(env);
       return NULL;
    }
 
@@ -2168,6 +2180,7 @@ hud_create(struct cso_context *cso, struct hud_context *share,
       hud_set_draw_context(hud, cso, st, st_invalidate_state);
 
    hud_parse_env_var(hud, screen, env, default_period_ms);
+   free(env);
    return hud;
 }
 
