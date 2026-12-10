@@ -59,6 +59,12 @@ struct callback_data {
    /* Base address of shared object, taken from Dl_info::dli_fbase */
    const void *dli_fbase;
 
+   /* Path of the shared object, taken from Dl_info::dli_fname. When set, objects
+    * with another name are skipped without reading their program headers: in a
+    * freshly forked process every such read is a page fault per object.
+    */
+   const char *dli_fname;
+
    struct build_id_note *note;
 };
 
@@ -98,6 +104,9 @@ static int
 build_id_find_nhdr_callback(struct dl_phdr_info *info, size_t size, void *data_)
 {
    struct callback_data *data = data_;
+
+   if (data->dli_fname && info->dlpi_name && strcmp(info->dlpi_name, data->dli_fname) != 0)
+      return 0;
 
    /* Calculate address where shared object is mapped into the process space.
     * (Using the base address and the virtual address of the first LOAD segment)
@@ -155,6 +164,7 @@ build_id_find_nhdr_for_addr(const void *addr)
 
    struct callback_data data = {
       .dli_fbase = info.dli_fbase,
+      .dli_fname = info.dli_fname,
       .note = NULL,
    };
 
@@ -162,8 +172,14 @@ build_id_find_nhdr_for_addr(const void *addr)
    if (!build_id_find_uuid_command(&data))
       return NULL;
 #else
-   if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data))
-      return NULL;
+   /* First only look at the object with our name; fall back to all objects in
+    * case the dynamic linker reports the name differently in the two APIs.
+    */
+   if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data)) {
+      data.dli_fname = NULL;
+      if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data))
+         return NULL;
+   }
 #endif /* DETECT_OS_APPLE */
 
    return data.note;
