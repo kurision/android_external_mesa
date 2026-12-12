@@ -29,6 +29,18 @@ fd5_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
    if (FD_DBG(LRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
       setup_lrz(rsc);
 
+   if (type == FD_LAYOUT_UBWC) {
+      /* Internal UBWC on A506 (see a506_internal_ubwc_ok()): the same
+       * single-plane layout and size limit as imported gralloc UBWC buffers.
+       * Fall back to linear, the default for internal a5xx textures.
+       */
+      struct fdl_image_params p = fd_image_params(prsc, true, 0, 0);
+      if (fdl5_layout_ubwc_rgba8888(&rsc->layout, &p) &&
+          rsc->layout.size < (1u << 26))
+         return rsc->layout.size;
+      type = FD_LAYOUT_LINEAR;
+   }
+
    if (type >= FD_LAYOUT_TILED)
       tile_mode = fd5_tile_mode(prsc);
    if (type == FD_LAYOUT_UBWC)

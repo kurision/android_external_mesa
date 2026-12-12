@@ -274,6 +274,18 @@ ir3_emit_image_dims(struct fd_screen *screen,
          unsigned off = const_state->image_dims.off[index];
 
          img = &si->si[index];
+
+         /* v4 (0026): a failed linearize of an internal A506 UBWC image in
+          * fd_set_shader_images() leaves the slot enabled with resource NULL
+          * (zeroed GPU descriptor).  Emit zero dims for it instead of
+          * dereferencing NULL here.
+          */
+         if (!img->resource) {
+            dims[off + 0] = 0;
+            dims[off + 1] = 0;
+            dims[off + 2] = 0;
+            continue;
+         }
          rsc = fd_resource(img->resource);
 
          dims[off + 0] = util_format_get_blocksize(img->format);

@@ -28,6 +28,7 @@
 #include "freedreno_query_hw.h"
 #include "freedreno_resource.h"
 #include "freedreno_screen.h"
+#include "util/u_debug.h"
 #include "freedreno_util.h"
 
 #include <errno.h>
@@ -191,7 +192,13 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
    struct fd_screen *screen = fd_screen(rsc->b.b.screen);
    uint32_t flags =
       ((prsc->target == PIPE_BUFFER) ? FD_BO_HINT_BUFFER : FD_BO_HINT_IMAGE) |
-      COND(rsc->layout.tile_mode, FD_BO_NOMAP) |
+      COND(rsc->layout.tile_mode && !(screen->gen == 5 && rsc->layout.ubwc),
+           FD_BO_NOMAP) |
+      /* a5xx UBWC images stay mappable (flags cleared on the CPU), so keep them
+       * out of the BO heap like the NOMAP UBWC images of a6xx: heap
+       * sub-allocations are only 64-byte aligned.
+       */
+      COND(screen->gen == 5 && rsc->layout.ubwc, _FD_BO_NOHEAP) |
       COND((prsc->usage == PIPE_USAGE_STAGING) &&
            (prsc->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT),
            FD_BO_CACHED_COHERENT) |
@@ -213,7 +220,21 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
     * the kernel, which are zeroed).  sleep(1) in this spot didn't work
     * around the issue, but any memset value seems to.
     */
-   if (rsc->layout.ubwc) {
+   if (rsc->layout.ubwc && screen->gen == 5) {
+      /* a5xx has no clear_ubwc: zero the flags of the internal allocation on
+       * the CPU (the flags plane is about 1/256 of the image). If the BO
+       * can't be mapped, lay the resource out linear and allocate again.
+       */
+      void *map = rsc->bo ? fd_bo_map(rsc->bo) : NULL;
+      if (map) {
+         memset(map, 0, rsc->layout.ubwc_layer_size);
+      } else if (rsc->bo) {
+         perf_debug("%" PRSC_FMT ": UBWC flags not mappable, using linear",
+                    PRSC_ARGS(prsc));
+         realloc_bo(rsc, screen->layout_resource(rsc, FD_LAYOUT_LINEAR));
+         return;
+      }
+   } else if (rsc->layout.ubwc) {
       rsc->needs_ubwc_clear = true;
    }
 
@@ -545,17 +566,18 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
  * blit, and swapping the state between shadow and original resource so it
  * appears to the gallium frontends as if nothing changed.
  */
-void
+bool
 fd_resource_uncompress(struct fd_context *ctx, struct fd_resource *rsc, bool linear)
 {
    tc_assert_driver_thread(ctx->tc);
 
    uint64_t modifier = linear ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_QCOM_TILED3;
 
-   ASSERTED bool success = fd_try_shadow_resource(ctx, rsc, 0, NULL, modifier);
-
-   /* shadow should not fail in any cases where we need to uncompress: */
-   assert(success);
+   /* The shadow can fail (e.g. the linear allocation fails).  Return the
+    * result instead of only asserting: in a release build the assert is
+    * compiled out and the caller would bind the still-compressed image.
+    */
+   return fd_try_shadow_resource(ctx, rsc, 0, NULL, modifier);
 }
 
 /**
@@ -1103,6 +1125,32 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
 {
    struct fd_resource *rsc = fd_resource(prsc);
 
+   /* v4: a5xx images have no UBWC.  An internal A506 UBWC render target that
+    * is exported must go out linear: once shared, fd_set_shader_images()
+    * skips the decompression and the a5xx image path gets a layout it cannot
+    * handle.  The layout is normally already finalized by the modifier query
+    * (fd_resource_get_param, PIPE_RESOURCE_PARAM_MODIFIER) before any
+    * modifier was reported; this is the fallback for a direct export.  If
+    * the transition fails, fail the export cleanly: do NOT mark the resource
+    * shared and do NOT hand out the still-compressed BO under linear
+    * metadata.  Already-imported UBWC buffers keep their modifier, as before.
+    */
+   if (prsc->target != PIPE_BUFFER && !rsc->b.is_shared &&
+       fd_screen(pscreen)->supports_a506_ubwc &&
+       rsc->layout.ubwc_layer_size) {
+      struct fd_context *actx = fd_screen_aux_context_get(pscreen);
+      /* re-check under the aux lock: a concurrent query/export may have
+       * linearized the resource already (serialized, not incorrect) */
+      bool ok = true;
+      if (rsc->layout.ubwc_layer_size)
+         ok = fd_resource_uncompress(actx, rsc, true);
+      fd_screen_aux_context_put(pscreen);
+      if (!ok) {
+         debug_warning("a5xx: failed to linearize internal UBWC image for export");
+         return false;
+      }
+   }
+
    rsc->b.is_shared = true;
 
    if (prsc->target == PIPE_BUFFER)
@@ -1176,6 +1224,34 @@ fd_resource_get_param(struct pipe_screen *pscreen,
       }
       return true;
    case PIPE_RESOURCE_PARAM_MODIFIER:
+      /* v4: finalize the layout BEFORE the modifier is reported.  The EGL
+       * export query (eglExportDMABUFImageQueryMESA) reads the modifier
+       * through this path, so an internal A506 UBWC render target that is
+       * not yet shared is linearized here and the query reports LINEAR; a
+       * later export (fd_resource_get_handle) then exports the already-final
+       * linear layout without re-deciding.  Reporting QCOM_COMPRESSED here
+       * and linearizing at export would hand the importer a linear FD with
+       * compressed metadata.  If the transition fails the query fails too:
+       * exporting would fail as well.
+       */
+      if (prsc->target != PIPE_BUFFER && !rsc->b.is_shared &&
+          fd_screen(pscreen)->supports_a506_ubwc &&
+          rsc->layout.ubwc_layer_size) {
+         struct fd_context *actx = fd_screen_aux_context_get(pscreen);
+         /* re-check under the aux lock: a concurrent query/export may have
+          * linearized the resource already (serialized, not incorrect).
+          * fd_resource_get_param is not assert_dt, so take the access cap
+          * explicitly for the analysis (runtime exclusion is the aux lock). */
+         bool ok = true;
+         if (rsc->layout.ubwc_layer_size) {
+            fd_context_access_begin(actx);
+            ok = fd_resource_uncompress(actx, rsc, true);
+            fd_context_access_end(actx);
+         }
+         fd_screen_aux_context_put(pscreen);
+         if (!ok)
+            return false;
+      }
       *value = fd_resource_modifier(rsc);
       return true;
    case PIPE_RESOURCE_PARAM_NPLANES:
@@ -1279,6 +1355,25 @@ has_explicit_modifier(const uint64_t *modifiers, int count)
     return false;
 }
 
+/* A506: UBWC for internal single-sample, single-level RGBA8 render targets,
+ * the same single-plane layout as imported gralloc UBWC buffers. Shader
+ * images are excluded (fd5_image has no UBWC); a resource that is bound as
+ * an image later is uncompressed in fd_set_shader_images().
+ */
+static bool
+a506_internal_ubwc_ok(struct fd_screen *screen, const struct pipe_resource *t)
+{
+   return screen->supports_a506_ubwc && !FD_DBG(NOUBWC) && !FD_DBG(NOTILE) &&
+          t->target == PIPE_TEXTURE_2D &&
+          t->format == PIPE_FORMAT_R8G8B8A8_UNORM && t->last_level == 0 &&
+          t->nr_samples <= 1 && t->array_size == 1 && t->depth0 == 1 &&
+          (t->bind & PIPE_BIND_RENDER_TARGET) &&
+          t->usage != PIPE_USAGE_STAGING &&
+          !(t->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_LINEAR |
+                       PIPE_BIND_USE_FRONT_RENDERING | PIPE_BIND_CONST_BW |
+                       PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHADER_IMAGE));
+}
+
 static enum fd_layout_type
 get_best_layout(struct fd_screen *screen,
                 const struct pipe_resource *tmpl, const uint64_t *modifiers,
@@ -1286,6 +1381,12 @@ get_best_layout(struct fd_screen *screen,
 {
    const bool can_implicit = has_implicit_modifier(modifiers, count);
    const bool can_explicit = has_explicit_modifier(modifiers, count);
+
+   /* a5xx keeps internal textures linear (no screen->tile_mode), so decide
+    * this before the linear early-outs below.
+    */
+   if (can_implicit && a506_internal_ubwc_ok(screen, tmpl))
+      return FD_LAYOUT_UBWC;
 
    /* First, find all the conditions which would force us to linear */
    if (!screen->tile_mode)

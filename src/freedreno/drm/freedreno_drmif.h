@@ -131,6 +131,7 @@ int fd_fence_wait(struct fd_fence *f);
 #define FD_BO_SCANOUT             BITSET_BIT(5)
 
 /* internal bo flags: */
+#define _FD_BO_NOHEAP             BITSET_BIT(6) /* Never sub-allocate from a BO heap */
 #define _FD_BO_NOSYNC             BITSET_BIT(7) /* Avoid userspace fencing on control buffers */
 
 /* Additional flags hinting usage, only used for tracing.  Buffers without
