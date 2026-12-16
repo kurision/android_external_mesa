@@ -102,6 +102,11 @@ fd_fence_destroy(struct pipe_fence_handle *fence)
 {
    fd_pipe_fence_ref(&fence->last_fence, NULL);
 
+   /* The batch reference is dropped when the batch is flushed, or when the
+    * fence is replaced as batch->fence before that:
+    */
+   assert(!fence->batch);
+
    tc_unflushed_batch_token_reference(&fence->tc_token, NULL);
 
    if (fence->syncobj)
@@ -292,7 +297,7 @@ fd_pipe_fence_server_signal(struct pipe_context *pctx,
          batch = fd_context_batch_nondraw(ctx);
       }
       fd_batch_reference(&fence->batch, batch);
-      fd_pipe_fence_ref(&batch->fence, fence);
+      fd_pipe_fence_replace_batch_fence(batch, fence);
       fd_batch_reference(&batch, NULL);
       fence->flushed = false;
       fence->use_fence_fd = true;
@@ -354,6 +359,20 @@ fd_pipe_fence_set_batch(struct pipe_fence_handle *fence, struct fd_batch *batch)
          fence->needs_signal = false;
       }
    }
+}
+
+/* Replace batch->fence before the batch is flushed.  The old fence (on gen < 6
+ * the one created with the batch) will not get the submit fence anymore, so
+ * it gives its batch reference back now, while the batch is still pinned by
+ * the caller and the context.
+ */
+void
+fd_pipe_fence_replace_batch_fence(struct fd_batch *batch,
+                                  struct pipe_fence_handle *fence)
+{
+   if (batch->fence && batch->fence != fence)
+      fd_pipe_fence_set_batch(batch->fence, NULL);
+   fd_pipe_fence_ref(&batch->fence, fence);
 }
 
 void

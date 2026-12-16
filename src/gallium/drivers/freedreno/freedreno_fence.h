@@ -87,6 +87,8 @@ bool fd_pipe_fence_is_fd(struct pipe_fence_handle *fence);
 struct fd_batch;
 struct pipe_fence_handle *fd_pipe_fence_create(struct fd_batch *batch);
 
+void fd_pipe_fence_replace_batch_fence(struct fd_batch *batch,
+                                       struct pipe_fence_handle *fence);
 void fd_pipe_fence_set_batch(struct pipe_fence_handle *fence,
                              struct fd_batch *batch);
 void fd_pipe_fence_set_submit_fence(struct pipe_fence_handle *fence,

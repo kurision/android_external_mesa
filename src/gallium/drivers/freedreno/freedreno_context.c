@@ -55,7 +55,7 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
     */
    if ((flags & TC_FLUSH_ASYNC) && fencep) {
       fd_pipe_fence_set_batch(*fencep, batch);
-      fd_pipe_fence_ref(&batch->fence, *fencep);
+      fd_pipe_fence_replace_batch_fence(batch, *fencep);
 
       /* If we have nothing to flush, update the pre-created unflushed
        * fence with the current state of the last-fence:
