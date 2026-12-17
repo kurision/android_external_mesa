@@ -351,9 +351,13 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
       OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
       for (i = 0; i < tex->num_textures; i++) {
          static const struct fd5_pipe_sampler_view dummy_view = {};
-         const struct fd5_pipe_sampler_view *view =
-            tex->textures[i] ? fd5_pipe_sampler_view(tex->textures[i])
-                             : &dummy_view;
+         const struct fd5_pipe_sampler_view *view = &dummy_view;
+         if (tex->textures[i]) {
+            struct fd5_pipe_sampler_view *so =
+               fd5_pipe_sampler_view(tex->textures[i]);
+            fd5_sampler_view_update(so);
+            view = so;
+         }
          enum a5xx_tile_mode tile_mode = TILE5_LINEAR;
 
          if (view->base.texture)

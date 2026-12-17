@@ -112,23 +112,47 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
                         const struct pipe_sampler_view *cso)
 {
    struct fd5_pipe_sampler_view *so = CALLOC_STRUCT(fd5_pipe_sampler_view);
-   struct fd_resource *rsc = fd_resource(prsc);
-   enum pipe_format format = cso->format;
-   unsigned lvl, layers = 0;
 
    if (!so)
       return NULL;
-
-   if (format == PIPE_FORMAT_X32_S8X24_UINT) {
-      rsc = rsc->stencil;
-      format = rsc->b.b.format;
-   }
 
    so->base = *cso;
    pipe_reference(NULL, &prsc->reference);
    so->base.texture = prsc;
    so->base.reference.count = 1;
    so->base.context = pctx;
+
+   /* With threaded context this runs on the application thread while a
+    * layout change of the resource may still be queued on the driver thread,
+    * so the layout is not read here: the texture constants are built at emit
+    * time, see fd5_sampler_view_update() (so->built is false until then).
+    */
+
+   return &so->base;
+}
+
+/* Build the texture constants from the current resource layout.  Called on
+ * the driver thread (emit), so it sees layout changes made there.
+ */
+void
+fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
+{
+   const struct pipe_sampler_view *cso = &so->base;
+   struct pipe_resource *prsc = cso->texture;
+   struct fd_resource *rsc = fd_resource(prsc);
+   enum pipe_format format = cso->format;
+   unsigned lvl, layers = 0;
+
+   if (format == PIPE_FORMAT_X32_S8X24_UINT) {
+      rsc = rsc->stencil;
+      format = rsc->b.b.format;
+   }
+
+   if (so->built && so->rsc_seqno == rsc->seqno)
+      return;
+
+   so->rsc_seqno = rsc->seqno;
+   so->built = true;
 
    so->texconst0 = A5XX_TEX_CONST_0_FMT(fd5_pipe2tex(format)) |
                    A5XX_TEX_CONST_0_SAMPLES(fd_msaa_samples(prsc->nr_samples)) |
@@ -214,8 +238,6 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
       so->texconst3 = A5XX_TEX_CONST_3_ARRAY_PITCH(rsc->layout.size) |
                       A5XX_TEX_CONST_3_TILE_ALL | A5XX_TEX_CONST_3_FLAG;
    }
-
-   return &so->base;
 }
 
 void
