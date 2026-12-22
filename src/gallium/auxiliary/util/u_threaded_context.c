@@ -4128,6 +4128,17 @@ tc_flush(struct pipe_context *_pipe, struct pipe_fence_handle **fence,
       if (fence) {
          struct tc_batch *next = &tc->batch_slots[tc->next];
 
+         /* The token has to belong to the batch that gets the flush call.  If
+          * the call does not fit, start the next batch before taking it.
+          * tc_flush_call is the larger of the two calls below.
+          */
+         if (next->num_total_slots + call_size(tc_flush_call) >
+             TC_SLOTS_PER_BATCH - 1) {
+            tc_batch_flush(tc, true);
+            tc->seen_fb_state = false;
+            next = &tc->batch_slots[tc->next];
+         }
+
          if (!next->token) {
             next->token = malloc(sizeof(*next->token));
             if (!next->token)
