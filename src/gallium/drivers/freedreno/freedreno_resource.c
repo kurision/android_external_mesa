@@ -172,15 +172,30 @@ int
 __fd_resource_wait(struct fd_context *ctx, struct fd_resource *rsc, unsigned op,
                    const char *func)
 {
-   if (op & FD_BO_PREP_NOSYNC)
-      return fd_bo_cpu_prep(rsc->bo, ctx->pipe, op);
-
+   struct fd_bo *bo = rsc->bo;
    int ret;
 
-   perf_time_ctx (ctx, 10000, "%s: a busy \"%" PRSC_FMT "\" BO stalled", func,
-                  PRSC_ARGS(&rsc->b.b)) {
-      ret = fd_bo_cpu_prep(rsc->bo, ctx->pipe, op);
+   /* Another context can switch the resource to new storage and drop the old
+    * BO during the wait (fd_resource_linearize(), under the screen lock), so
+    * hold a reference to the BO that is waited for:
+    */
+   if (rsc->can_linearize) {
+      fd_screen_lock(ctx->screen);
+      bo = fd_bo_ref(rsc->bo);
+      fd_screen_unlock(ctx->screen);
    }
+
+   if (op & FD_BO_PREP_NOSYNC) {
+      ret = fd_bo_cpu_prep(bo, ctx->pipe, op);
+   } else {
+      perf_time_ctx (ctx, 10000, "%s: a busy \"%" PRSC_FMT "\" BO stalled",
+                     func, PRSC_ARGS(&rsc->b.b)) {
+         ret = fd_bo_cpu_prep(bo, ctx->pipe, op);
+      }
+   }
+
+   if (rsc->can_linearize)
+      fd_bo_del(bo);
 
    return ret;
 }
@@ -221,6 +236,7 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
     * around the issue, but any memset value seems to.
     */
    if (rsc->layout.ubwc && screen->gen == 5) {
+      rsc->can_linearize = true;
       /* a5xx has no clear_ubwc: zero the flags of the internal allocation on
        * the CPU (the flags plane is about 1/256 of the image). If the BO
        * can't be mapped, lay the resource out linear and allocate again.
@@ -580,6 +596,213 @@ fd_resource_uncompress(struct fd_context *ctx, struct fd_resource *rsc, bool lin
    return fd_try_shadow_resource(ctx, rsc, 0, NULL, modifier);
 }
 
+/* Flush all batches of this context, in order. */
+static void
+flush_all_batches(struct fd_context *ctx) assert_dt
+{
+   struct fd_batch *batch = fd_bc_last_batch(ctx);
+
+   if (!batch)
+      return;
+
+   fd_bc_add_flush_deps(ctx, batch);
+   fd_batch_flush(batch);
+   fd_batch_reference(&batch, NULL);
+}
+
+/* Copy to the new linear storage and wait until the copy is done. */
+static bool
+copy_to_linear(struct fd_context *ctx, struct pipe_resource *dst,
+               struct pipe_resource *src) assert_dt
+{
+   struct pipe_context *pctx = &ctx->base;
+
+   /* only single sampled RGBA8 with one level and one layer gets internal
+    * UBWC, and that is always renderable
+    */
+   assert(src->last_level == 0 && src->array_size == 1 && src->depth0 == 1);
+   assert(is_renderable(src));
+
+   struct pipe_blit_info blit = {};
+   blit.dst.resource = dst;
+   blit.dst.format = dst->format;
+   blit.src.resource = src;
+   blit.src.format = src->format;
+   blit.dst.box.width = blit.src.box.width = src->width0;
+   blit.dst.box.height = blit.src.box.height = src->height0;
+   blit.dst.box.depth = blit.src.box.depth = 1;
+   blit.mask = util_format_get_mask(src->format);
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+
+   /* Submitted work of other contexts may still run, and the copy is not
+    * ordered after it.
+    */
+   if (fd_resource_wait(ctx, fd_resource(src), FD_BO_PREP_READ))
+      return false;
+
+   /* Disable occlusion queries during the copy. */
+   bool saved_active_queries = ctx->active_queries;
+   pctx->set_active_query_state(pctx, false);
+   do_blit(ctx, &blit, false);
+   pctx->set_active_query_state(pctx, saved_active_queries);
+
+   fd_bc_flush_writer(ctx, fd_resource(dst));
+
+   return !fd_resource_wait(ctx, fd_resource(dst), FD_BO_PREP_READ);
+}
+
+/* Is this an internal UBWC resource that still has to go linear before it can
+ * be bound as an image or exported?  Another context can be busy with either.
+ */
+bool
+fd_resource_needs_linear(struct fd_screen *screen, struct fd_resource *rsc)
+{
+   if (!rsc->can_linearize)
+      return false;
+
+   fd_screen_lock(screen);
+   bool needs_linear = !rsc->b.is_shared && rsc->layout.ubwc;
+   fd_screen_unlock(screen);
+
+   return needs_linear;
+}
+
+/**
+ * a5xx: give an internal UBWC texture a linear layout for a shader image bind
+ * (a5xx images have no UBWC).
+ *
+ * fd_try_shadow_resource() switches the storage first and fills it afterwards
+ * in this context's batch, and it flushes the batches of every context that
+ * render to the resource.  Here another context may use the resource at the
+ * same time, so this is the slow and safe way:
+ *  - close the resource: a batch or a blit of another context that renders to
+ *    it is flushed before the copy or after the switch, not in between;
+ *  - copy into new storage and wait until the copy is done: another context's
+ *    submissions are not ordered after this one's;
+ *  - then switch layout and BO together, under the screen lock.  Under the
+ *    same lock a5xx emit reads them for an image or a blit, and a sampler
+ *    view reads them and keeps them, see fd5_sampler_view_update().
+ *
+ * Batches of another context are not flushed from this thread.  They do not
+ * have to be: an unflushed batch that renders to the resource (or only has it
+ * attached, or draws with all color writes masked) takes the layout and the BO
+ * when it is flushed.  Then it loads from the new storage and stores to it, so
+ * no write is lost.  A batch that samples the resource keeps the old storage
+ * alive and sees the content from before the switch.
+ *
+ * The state other contexts emitted is not touched from this thread either:
+ * each of them emits it again before its next draw, see
+ * fd_context_check_storage().
+ *
+ * No deadlock: while the resource is closed, this context only waits for marks
+ * on it and for the GPU.
+ *  - Who holds a mark does not wait for a closed resource, nor for a batch
+ *    slot, before the mark is gone.
+ *  - The batch for the copy comes first: with all slots of the batch cache
+ *    taken by other contexts, it would have to wait for them, and they can be
+ *    waiting for this resource.
+ *  - All other batches of this context are flushed before.
+ *
+ * Returns false if there is no memory for the copy or waiting for it failed.
+ */
+bool
+fd_resource_linearize(struct fd_context *ctx, struct fd_resource *rsc)
+   assert_dt
+{
+   struct pipe_screen *pscreen = ctx->base.screen;
+   struct pipe_resource *prsc = &rsc->b.b;
+   struct fd_screen *screen = ctx->screen;
+   const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+   bool ok = true;
+
+   tc_assert_driver_thread(ctx->tc);
+   assert(rsc->can_linearize);
+
+   struct pipe_resource *plin =
+      pscreen->resource_create_with_modifiers(pscreen, prsc, &modifier, 1);
+   if (!plin)
+      return false;
+
+   struct fd_resource *lin = fd_resource(plin);
+
+   /* This context's own rendering comes first.  All of it: if another context
+    * is tracked as the writer, a batch of this one that renders to the
+    * resource is not tracked.
+    */
+   flush_all_batches(ctx);
+   ctx->blit_batch = fd_bc_alloc_batch(ctx, true);
+
+   fd_screen_lock(screen);
+   while (ok && rsc->layout.ubwc) {
+      struct fd_resource_tracking *track = NULL;
+
+      if (rsc->track->linearizing) {
+         /* another context was first */
+         fd_resource_tracking_wait_locked(screen, rsc->track,
+                                          &rsc->track->linearize_fence);
+         continue;
+      }
+
+      fd_resource_tracking_reference(&track, rsc->track);
+      track->linearizing = true;
+      util_queue_fence_reset(&track->linearize_fence);
+
+      uint16_t seqno = rsc->seqno;
+
+      /* Flushes that have started already took the old storage. */
+      while (track->flushing)
+         fd_resource_tracking_wait_locked(screen, track, &track->flush_fence);
+
+      if (rsc->valid && rsc->seqno == seqno) {
+         fd_screen_unlock(screen);
+         ok = copy_to_linear(ctx, plin, prsc);
+         fd_screen_lock(screen);
+      }
+
+      /* The storage can only have been replaced meanwhile by an export
+       * (fd_try_shadow_resource()), which makes it linear too.
+       */
+      if (ok && rsc->seqno == seqno) {
+         /* The tracking stays with the resource: an unflushed batch that uses
+          * it must stay visible.
+          */
+         SWAP(rsc->bo, lin->bo);
+         SWAP(rsc->layout, lin->layout);
+         p_atomic_set(&rsc->seqno, seqno_next_u16(&screen->rsc_seqno));
+         p_atomic_inc(&screen->storage_gen);
+      }
+
+      track->linearizing = false;
+      util_queue_fence_signal(&track->linearize_fence);
+      fd_resource_tracking_reference(&track, NULL);
+   }
+   fd_screen_unlock(screen);
+
+   if (ctx->blit_batch) {
+      /* There was no copy.  The batch may have taken the fence that the next
+       * work of this context has to wait for, see fd_context_switch_to().
+       */
+      struct fd_batch *batch = ctx->blit_batch;
+
+      ctx->blit_batch = NULL;
+      ctx->in_fence_fd = batch->in_fence_fd;
+      batch->in_fence_fd = -1;
+
+      /* The fence every a5xx batch starts with holds a reference to the
+       * batch until it is flushed.  Drop that one too, or the empty batch
+       * keeps its slot in the shared batch cache.
+       */
+      if (batch->fence)
+         fd_pipe_fence_set_batch(batch->fence, NULL);
+
+      fd_batch_reference(&batch, NULL);
+   }
+
+   pipe_resource_reference(&plin, NULL);
+
+   return ok;
+}
+
 /**
  * Debug helper to hexdump a resource.
  */
@@ -884,7 +1107,22 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
     * splitting a batch.. for ex, mid-frame texture uploads to a tiled
     * texture.
     */
-   if (rsc->layout.tile_mode) {
+   bool tiled;
+   if (rsc->can_linearize) {
+      /* Another context can switch a UBWC resource to linear storage
+       * (fd_resource_linearize()), under the screen lock and never back.  So
+       * if it is linear under the lock, the BO and the layout read below are
+       * the linear ones too.  The stride the caller already filled in is the
+       * same for both: RGBA8 has the same pitch alignment in UBWC and linear.
+       */
+      fd_screen_lock(ctx->screen);
+      tiled = rsc->layout.tile_mode;
+      fd_screen_unlock(ctx->screen);
+   } else {
+      tiled = rsc->layout.tile_mode;
+   }
+
+   if (tiled) {
       return resource_transfer_map_staging(pctx, prsc, level, usage, box, trans);
    } else if ((usage & PIPE_MAP_READ) && !fd_bo_is_cached(rsc->bo)) {
       perf_debug_ctx(ctx, "wc readback: prsc=%p, level=%u, usage=%x, box=%dx%d+%d,%d",
@@ -1325,6 +1563,8 @@ alloc_resource_struct(struct pipe_screen *pscreen,
       free(rsc);
       return NULL;
    }
+   util_queue_fence_init(&rsc->track->flush_fence);
+   util_queue_fence_init(&rsc->track->linearize_fence);
 
    pipe_reference_init(&rsc->track->reference, 1);
 

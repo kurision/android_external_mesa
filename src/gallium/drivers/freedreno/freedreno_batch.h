@@ -312,6 +312,7 @@ struct fd_batch_subpass *fd_batch_create_subpass(struct fd_batch *batch) assert_
 void fd_batch_set_fb(struct fd_batch *batch, const struct pipe_framebuffer_state *pfb) assert_dt;
 
 void fd_batch_flush(struct fd_batch *batch) assert_dt;
+void fd_batch_flush_dependencies(struct fd_batch *batch) assert_dt;
 bool fd_batch_has_dep(struct fd_batch *batch, struct fd_batch *dep) assert_dt;
 void fd_batch_add_dep(struct fd_batch *batch, struct fd_batch *dep) assert_dt;
 void fd_batch_resource_write(struct fd_batch *batch,

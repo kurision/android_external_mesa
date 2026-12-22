@@ -42,6 +42,14 @@ struct fd5_pipe_sampler_view {
     */
    uint16_t rsc_seqno;
    bool built;
+   /* Only for a resource that another context can switch to new storage
+    * (rsc->can_linearize), else NULL: the BO, with a reference, and the tile
+    * mode that belong to the constants above.  They are read together under
+    * the screen lock, so emit needs no lock while the seqno still matches,
+    * and what it emits always belongs together.
+    */
+   struct fd_bo *bo;
+   enum a5xx_tile_mode tile_mode;
 };
 
 static inline struct fd5_pipe_sampler_view *

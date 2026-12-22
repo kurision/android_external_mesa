@@ -82,6 +82,21 @@ struct fd_resource_tracking {
 
    /* Bitmask of PIPE_BARRIER_x emit since last write: */
    uint32_t executed_barriers;
+
+   /* a5xx, UBWC resources only, protected by the screen lock.
+    *
+    * flushing: number of batches and blits that are being built or flushed
+    * with the current storage and are not covered by a fence on the BO yet,
+    * see mark_flushing_locked().  flush_fence is signalled while it is zero.
+    *
+    * linearizing: a context is copying the resource to linear storage, see
+    * fd_resource_linearize().  linearize_fence is signalled while it is
+    * false.
+    */
+   unsigned flushing;
+   bool linearizing;
+   struct util_queue_fence flush_fence;
+   struct util_queue_fence linearize_fence;
 };
 
 void __fd_resource_tracking_destroy(struct fd_resource_tracking *track);
@@ -94,6 +109,10 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
 
    if (pipe_reference(&(*ptr)->reference, &track->reference)) {
       assert(!old_track->write_batch);
+      assert(!old_track->flushing);
+      assert(!old_track->linearizing);
+      util_queue_fence_destroy(&old_track->flush_fence);
+      util_queue_fence_destroy(&old_track->linearize_fence);
       free(old_track);
    }
 
@@ -113,6 +132,13 @@ struct fd_resource {
    /* buffer range that has been initialized */
    struct util_range valid_buffer_range;
    bool valid;
+
+   /* a5xx: allocated with internal UBWC, so fd_resource_linearize() of any
+    * context can switch it to linear storage, under the screen lock.  Never
+    * changes after allocation, so a resource without it needs no lock.
+    */
+   bool can_linearize;
+
    struct renderonly_scanout *scanout;
 
    /* reference to the resource holding stencil data for a z32_s8 texture */
@@ -394,6 +420,18 @@ void fd_replace_buffer_storage(struct pipe_context *ctx,
 bool fd_resource_busy(struct pipe_screen *pscreen, struct pipe_resource *prsc,
                       unsigned usage);
 
+void fd_resource_tracking_wait_locked(struct fd_screen *screen,
+                                      struct fd_resource_tracking *track,
+                                      struct util_queue_fence *fence);
+void fd_resource_begin_blit_locked(struct fd_context *ctx,
+                                   struct fd_resource *rsc,
+                                   struct util_dynarray *tracks);
+void fd_resource_end_flush(struct fd_screen *screen,
+                           struct util_dynarray *tracks);
+bool fd_resource_needs_linear(struct fd_screen *screen,
+                              struct fd_resource *rsc);
+bool fd_resource_linearize(struct fd_context *ctx,
+                           struct fd_resource *rsc) assert_dt;
 bool fd_resource_uncompress(struct fd_context *ctx,
                             struct fd_resource *rsc,
                             bool linear) assert_dt;

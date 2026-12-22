@@ -627,6 +627,7 @@ bool
 fd5_blitter_blit(struct fd_context *ctx,
                  const struct pipe_blit_info *info) assert_dt
 {
+   struct util_dynarray flushing = UTIL_DYNARRAY_INIT;
    struct pipe_blit_info unorm_info;
    struct fd_batch *batch;
 
@@ -646,7 +647,12 @@ fd5_blitter_blit(struct fd_context *ctx,
    struct fd_resource *src = fd_resource(info->src.resource);
    struct fd_resource *dst = fd_resource(info->dst.resource);
 
-   batch = fd_bc_alloc_batch(ctx, true);
+   if (ctx->blit_batch) {
+      batch = ctx->blit_batch;
+      ctx->blit_batch = NULL;
+   } else {
+      batch = fd_bc_alloc_batch(ctx, true);
+   }
 
    fd_screen_lock(ctx->screen);
 
@@ -656,6 +662,11 @@ fd5_blitter_blit(struct fd_context *ctx,
    fd_screen_unlock(ctx->screen);
 
    DBG_BLIT(info, batch);
+
+   /* Flush what this blit depends on now: that can wait for the linearization
+    * of another resource, and nothing may wait for that with dst marked.
+    */
+   fd_batch_flush_dependencies(batch);
 
    fd_batch_update_queries(batch);
 
@@ -670,7 +681,15 @@ fd5_blitter_blit(struct fd_context *ctx,
       /* I don't *think* we need to handle blits between buffer <-> !buffer */
       assert(info->src.resource->target != PIPE_BUFFER);
       assert(info->dst.resource->target != PIPE_BUFFER);
+
+      /* the layouts and the BOs come from the same storage, see
+       * fd_resource_linearize()
+       */
+      fd_screen_lock(ctx->screen);
+      assert(!batch->dependents_mask);
+      fd_resource_begin_blit_locked(ctx, dst, &flushing);
       emit_blit(batch->draw, info);
+      fd_screen_unlock(ctx->screen);
 
       /* a separate stencil is a resource of its own, so it needs its own blit */
       if ((info->mask & PIPE_MASK_S) && src->stencil && dst->stencil) {
@@ -695,6 +714,7 @@ fd5_blitter_blit(struct fd_context *ctx,
 
    fd_batch_flush(batch);
    fd_batch_reference(&batch, NULL);
+   fd_resource_end_flush(ctx->screen, &flushing);
 
    /* Acc query state will have been dirtied by our fd_batch_update_queries, so
     * the ctx->batch may need to turn its queries back on.

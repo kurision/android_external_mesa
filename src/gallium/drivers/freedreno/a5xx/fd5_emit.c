@@ -361,7 +361,9 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
          enum a5xx_tile_mode tile_mode = TILE5_LINEAR;
 
          if (view->base.texture)
-            tile_mode = fd_resource(view->base.texture)->layout.tile_mode;
+            tile_mode = view->bo
+                           ? view->tile_mode
+                           : fd_resource(view->base.texture)->layout.tile_mode;
 
          OUT_RING(ring,
                   view->texconst0 | A5XX_TEX_CONST_0_TILE_MODE(tile_mode));
@@ -372,7 +374,7 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
             struct fd_resource *rsc = fd_resource(view->base.texture);
             if (view->base.format == PIPE_FORMAT_X32_S8X24_UINT)
                rsc = rsc->stencil;
-            OUT_RELOC(ring, rsc->bo, view->offset,
+            OUT_RELOC(ring, view->bo ? view->bo : rsc->bo, view->offset,
                       (uint64_t)view->texconst5 << 32, 0);
          } else {
             OUT_RING(ring, 0x00000000);

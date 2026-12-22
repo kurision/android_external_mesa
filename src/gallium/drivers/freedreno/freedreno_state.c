@@ -230,7 +230,8 @@ fd_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
 
             /* v4: a5xx images have no UBWC: an internal A506 UBWC render
              * target that is bound as an image after creation goes linear
-             * here.  If the linear transition fails, keep the slot enabled
+             * here; other contexts may use it meanwhile, see
+             * fd_resource_linearize().  If that fails, keep the slot enabled
              * with a NULL resource instead of clearing enabled_mask: the
              * gen-specific emit (e.g. fd5_emit_images -> translate_image)
              * turns a NULL resource into a zeroed GPU descriptor, so no
@@ -238,9 +239,8 @@ fd_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
              * from an earlier draw.  (A release build would not be stopped
              * by the assert that used to be inside uncompress.)
              */
-            if (ctx->screen->gen == 5 && img_rsc->layout.ubwc &&
-                !img_rsc->b.is_shared &&
-                !fd_resource_uncompress(ctx, img_rsc, true)) {
+            if (fd_resource_needs_linear(ctx->screen, img_rsc) &&
+                !fd_resource_linearize(ctx, img_rsc)) {
                perf_debug_ctx(ctx, "a5xx: linearize of UBWC image failed, binding null image\n");
                pipe_resource_reference(&buf->resource, NULL);
                buf->resource = NULL;

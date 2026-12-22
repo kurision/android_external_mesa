@@ -66,6 +66,12 @@ struct fd_screen {
    uint32_t highest_bank_bit;
    bool supports_a506_ubwc;
 
+   /* Incremented each time fd_resource_linearize() switches a resource to
+    * new storage; each context compares it with the value it saw last before
+    * it draws, see fd_context_check_storage().
+    */
+   uint32_t storage_gen;
+
    const struct fd_dev_id *dev_id;
    uint8_t gen;      /* GPU (major) generation */
    uint32_t gpu_id;  /* 220, 305, etc */

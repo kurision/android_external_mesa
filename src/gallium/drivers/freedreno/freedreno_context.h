@@ -388,6 +388,11 @@ struct fd_context {
     */
    bool no_implicit_sync;
 
+   /* screen->storage_gen this context saw last, see
+    * fd_context_check_storage():
+    */
+   uint32_t storage_gen dt;
+
    /* track last known reset status globally and per-context to
     * determine if more resets occurred since then.  If global reset
     * count increases, it means some other context crashed.  If
@@ -415,6 +420,11 @@ struct fd_context {
 
    /* For catching recursion problems with blit fallback: */
    bool in_blit : 1 dt;
+
+   /* a5xx: batch for the next blit, allocated beforehand, see
+    * fd_resource_linearize().
+    */
+   struct fd_batch *blit_batch dt;
 
    /* points to either scissor or disabled_scissor depending on rast state: */
    struct pipe_scissor_state *current_scissor dt;
@@ -713,6 +723,22 @@ fd_context_all_dirty(struct fd_context *ctx) assert_dt
    for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
       ctx->dirty_shader[i] = (enum fd_dirty_shader_state) ~0;
       ctx->dirty_shader_resource[i] = (enum fd_dirty_shader_state) ~0;
+   }
+}
+
+/* Before a draw or dispatch, on this context's own thread: a resource may have
+ * been switched to new storage by this or another context
+ * (fd_resource_linearize()).  The state this context emitted may still point
+ * at the old storage, so emit everything again.
+ */
+static inline void
+fd_context_check_storage(struct fd_context *ctx) assert_dt
+{
+   uint32_t gen = p_atomic_read(&ctx->screen->storage_gen);
+
+   if (unlikely(gen != ctx->storage_gen)) {
+      ctx->storage_gen = gen;
+      fd_context_all_dirty(ctx);
    }
 }
 

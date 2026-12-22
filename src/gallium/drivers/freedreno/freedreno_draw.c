@@ -340,6 +340,8 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (!fd_render_condition_check(pctx))
       return;
 
+   fd_context_check_storage(ctx);
+
    /* Upload a user index buffer. */
    struct pipe_resource *indexbuf = NULL;
    unsigned index_offset = 0;
@@ -614,6 +616,8 @@ fd_launch_grid(struct pipe_context *pctx,
     */
    if (isolate_compute && ctx->batch_nondraw)
       fd_batch_flush(ctx->batch_nondraw);
+
+   fd_context_check_storage(ctx);
 
    batch = fd_context_batch_nondraw(ctx);
    if (isolate_compute)

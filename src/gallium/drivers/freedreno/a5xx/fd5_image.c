@@ -203,6 +203,13 @@ fd5_emit_images(struct fd_context *ctx, struct fd_ringbuffer *ring,
    unsigned enabled_mask = so->enabled_mask;
    const struct ir3_ibo_mapping *m = &v->image_mapping;
 
+   if (!enabled_mask)
+      return;
+
+   /* the layout and the BO come from the same storage, see
+    * fd_resource_linearize()
+    */
+   fd_screen_lock(ctx->screen);
    while (enabled_mask) {
       unsigned index = u_bit_scan(&enabled_mask);
       struct fd5_image img;
@@ -214,4 +221,5 @@ fd5_emit_images(struct fd_context *ctx, struct fd_ringbuffer *ring,
       emit_image_ssbo(ring, v->num_ssbos + index, &img,
                       shader);
    }
+   fd_screen_unlock(ctx->screen);
 }

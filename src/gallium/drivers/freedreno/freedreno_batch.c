@@ -209,8 +209,8 @@ cleanup_submit(struct fd_batch *batch)
 static void
 batch_flush(struct fd_batch *batch, bool last_batch) assert_dt;
 
-static void
-batch_flush_dependencies(struct fd_batch *batch) assert_dt
+void
+fd_batch_flush_dependencies(struct fd_batch *batch) assert_dt
 {
    struct fd_batch_cache *cache = &batch->ctx->screen->batch_cache;
    struct fd_batch *dep;
@@ -253,6 +253,124 @@ batch_reset_resources(struct fd_batch *batch)
       rsc->track->batch_mask &= ~(1 << batch->idx);
       if (rsc->track->write_batch == batch)
          fd_batch_reference_locked(&rsc->track->write_batch, NULL);
+   }
+}
+
+/* a5xx: a batch leaves the write tracking (batch_reset_resources()) before its
+ * gmem commands are built and its fence is attached to the BOs, and a blit
+ * takes the layout and the BO of its destination long before that.  In that
+ * window fd_resource_linearize() of another context must not copy or switch
+ * the storage.  So the resource is marked from before the storage is looked
+ * at, until waiting for the BO is enough.
+ *
+ * The other way around, no mark is taken while another context has the
+ * resource closed for its copy.  A context never waits for that while it
+ * holds a mark.
+ */
+static void
+mark_flushing_locked(struct fd_resource *rsc, struct util_dynarray *tracks)
+{
+   struct fd_resource_tracking *track = NULL;
+
+   if (!rsc->can_linearize || !rsc->layout.ubwc)
+      return;
+
+   fd_resource_tracking_reference(&track, rsc->track);
+   if (track->flushing++ == 0)
+      util_queue_fence_reset(&track->flush_fence);
+   util_dynarray_append(tracks, track);
+}
+
+/* Returns true if it had to wait.  The screen lock is dropped meanwhile. */
+static bool
+wait_linearize_locked(struct fd_context *ctx, struct fd_resource *rsc)
+{
+   if (!rsc->track->linearizing)
+      return false;
+
+   fd_resource_tracking_wait_locked(ctx->screen, rsc->track,
+                                    &rsc->track->linearize_fence);
+   return true;
+}
+
+/* Wait for a tracking fence without the screen lock.
+ *
+ * These fences are used again and again, and util_queue_fence_reset() asks
+ * that nobody is still waiting then.  A thread that was woken may not have
+ * returned from its wait yet when the fence is reset.  It then waits for the
+ * next signal, which always comes, and every caller looks at the state again
+ * under the lock.  The reference keeps the fence alive.
+ */
+void
+fd_resource_tracking_wait_locked(struct fd_screen *screen,
+                                 struct fd_resource_tracking *track,
+                                 struct util_queue_fence *fence)
+{
+   struct fd_resource_tracking *ref = NULL;
+
+   fd_screen_assert_locked(screen);
+
+   fd_resource_tracking_reference(&ref, track);
+   fd_screen_unlock(screen);
+   util_queue_fence_wait(fence);
+   fd_screen_lock(screen);
+   fd_resource_tracking_reference(&ref, NULL);
+}
+
+void
+fd_resource_begin_blit_locked(struct fd_context *ctx, struct fd_resource *rsc,
+                              struct util_dynarray *tracks)
+{
+   while (wait_linearize_locked(ctx, rsc))
+      ;
+   mark_flushing_locked(rsc, tracks);
+}
+
+void
+fd_resource_end_flush(struct fd_screen *screen, struct util_dynarray *tracks)
+{
+   if (tracks->size) {
+      fd_screen_lock(screen);
+      util_dynarray_foreach (tracks, struct fd_resource_tracking *, track) {
+         assert((*track)->flushing > 0);
+         if (--(*track)->flushing == 0)
+            util_queue_fence_signal(&(*track)->flush_fence);
+         fd_resource_tracking_reference(track, NULL);
+      }
+      fd_screen_unlock(screen);
+   }
+
+   util_dynarray_fini(tracks);
+}
+
+/* Call before batch_reset_resources(). */
+static void
+batch_begin_flush_locked(struct fd_batch *batch, struct util_dynarray *tracks)
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+   bool waited;
+
+   fd_screen_assert_locked(batch->ctx->screen);
+
+   if (batch->ctx->screen->gen != 5)
+      return;
+
+   /* The gmem code reads the layout and the BO of every attachment, also of
+    * one that no draw wrote.  First wait for all of them, then mark them all
+    * under the same lock.
+    */
+   do {
+      waited = false;
+      for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+         if (pfb->cbufs[i].texture)
+            waited |= wait_linearize_locked(
+               batch->ctx, fd_resource(pfb->cbufs[i].texture));
+      }
+   } while (waited);
+
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+      if (pfb->cbufs[i].texture)
+         mark_flushing_locked(fd_resource(pfb->cbufs[i].texture), tracks);
    }
 }
 
@@ -356,9 +474,18 @@ batch_flush(struct fd_batch *batch, bool last_batch)
     */
    fd_batch_finish_queries(batch);
 
-   batch_flush_dependencies(batch);
+   fd_batch_flush_dependencies(batch);
+
+   struct util_dynarray flushing = UTIL_DYNARRAY_INIT;
 
    fd_screen_lock(batch->ctx->screen);
+   batch_begin_flush_locked(batch, &flushing);
+   if (batch->flushed) {
+      /* by another thread, while this one waited without the lock */
+      fd_screen_unlock(batch->ctx->screen);
+      fd_resource_end_flush(batch->ctx->screen, &flushing);
+      return;
+   }
    batch_reset_resources(batch);
    /* NOTE: remove=false removes the batch from the hashtable, so future
     * lookups won't cache-hit a flushed batch, but leaves the weak reference
@@ -389,6 +516,8 @@ batch_flush(struct fd_batch *batch, bool last_batch)
       fd_pipe_fence_ref(&batch->ctx->last_fence, batch->fence);
 
    fd_gmem_render_tiles(batch);
+
+   fd_resource_end_flush(batch->ctx->screen, &flushing);
 
    assert(batch->reference.count > 0);
 

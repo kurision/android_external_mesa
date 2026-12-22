@@ -131,28 +131,26 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
    return &so->base;
 }
 
-/* Build the texture constants from the current resource layout.  Called on
- * the driver thread (emit), so it sees layout changes made there.
- */
-void
-fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
+static void
+fd5_sampler_view_destroy(struct pipe_context *pctx,
+                         struct pipe_sampler_view *view)
+{
+   struct fd5_pipe_sampler_view *so = fd5_pipe_sampler_view(view);
+
+   if (so->bo)
+      fd_bo_del(so->bo);
+
+   pipe_resource_reference(&view->texture, NULL);
+   FREE(so);
+}
+
+static void
+build_texconst(struct fd5_pipe_sampler_view *so, struct fd_resource *rsc,
+               enum pipe_format format)
 {
    const struct pipe_sampler_view *cso = &so->base;
    struct pipe_resource *prsc = cso->texture;
-   struct fd_resource *rsc = fd_resource(prsc);
-   enum pipe_format format = cso->format;
    unsigned lvl, layers = 0;
-
-   if (format == PIPE_FORMAT_X32_S8X24_UINT) {
-      rsc = rsc->stencil;
-      format = rsc->b.b.format;
-   }
-
-   if (so->built && so->rsc_seqno == rsc->seqno)
-      return;
-
-   so->rsc_seqno = rsc->seqno;
-   so->built = true;
 
    so->texconst0 = A5XX_TEX_CONST_0_FMT(fd5_pipe2tex(format)) |
                    A5XX_TEX_CONST_0_SAMPLES(fd_msaa_samples(prsc->nr_samples)) |
@@ -240,11 +238,55 @@ fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
    }
 }
 
+/* Build the texture constants from the current resource layout.  Called on
+ * the driver thread (emit), so it sees layout changes made there.
+ */
+void
+fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
+{
+   const struct pipe_sampler_view *cso = &so->base;
+   struct fd_resource *rsc = fd_resource(cso->texture);
+   enum pipe_format format = cso->format;
+
+   if (format == PIPE_FORMAT_X32_S8X24_UINT) {
+      rsc = rsc->stencil;
+      format = rsc->b.b.format;
+   }
+
+   /* A switch by another context changes the seqno before
+    * screen->storage_gen, and this context has read that one before the emit,
+    * see fd_context_check_storage().
+    */
+   if (so->built && so->rsc_seqno == p_atomic_read_relaxed(&rsc->seqno))
+      return;
+
+   if (rsc->can_linearize) {
+      struct fd_screen *screen = fd_screen(rsc->b.b.screen);
+      struct fd_bo *old_bo = so->bo;
+
+      fd_screen_lock(screen);
+      so->rsc_seqno = rsc->seqno;
+      so->bo = fd_bo_ref(rsc->bo);
+      so->tile_mode = rsc->layout.tile_mode;
+      build_texconst(so, rsc, format);
+      fd_screen_unlock(screen);
+
+      if (old_bo)
+         fd_bo_del(old_bo);
+   } else {
+      so->rsc_seqno = rsc->seqno;
+      build_texconst(so, rsc, format);
+   }
+
+   so->built = true;
+}
+
 void
 fd5_texture_init(struct pipe_context *pctx)
 {
    pctx->create_sampler_state = fd5_sampler_state_create;
    pctx->bind_sampler_states = fd_sampler_states_bind;
    pctx->create_sampler_view = fd5_sampler_view_create;
+   pctx->sampler_view_destroy = fd5_sampler_view_destroy;
    pctx->set_sampler_views = fd_set_sampler_views;
 }
