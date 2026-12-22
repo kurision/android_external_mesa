@@ -218,6 +218,10 @@ batch_flush_dependencies(struct fd_batch *batch) assert_dt
    foreach_batch (dep, cache, batch->dependents_mask) {
       assert(dep->ctx == batch->ctx);
       batch_flush(dep, false);
+      /* Before the reference is dropped: that can free the slot, and another
+       * context can put its own batch there.
+       */
+      batch->dependents_mask &= ~(1 << dep->idx);
       fd_batch_reference(&dep, NULL);
    }
 
