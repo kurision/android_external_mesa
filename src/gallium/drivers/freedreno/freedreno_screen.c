@@ -386,7 +386,7 @@ fd_init_screen_caps(struct fd_screen *screen)
    /* this is probably not totally correct.. but it's a start: */
 
    /* Supported features (boolean caps). */
-   if (is_a6xx(screen)) {
+   if (is_a6xx(screen) || is_a5xx(screen)) {
       /* Direct upload is slightly faster without TC, and indirect causes
        * regression on at least a3xx.
        */
