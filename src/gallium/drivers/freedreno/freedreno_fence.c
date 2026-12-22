@@ -212,11 +212,38 @@ fd_create_pipe_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **pf
 
 void
 fd_pipe_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *fence, uint64_t value)
+   in_dt
 {
    struct fd_context *ctx = fd_context(pctx);
    assert(!value);
 
    MESA_TRACE_FUNC();
+
+   /* With threaded context, the flush behind another context's fence can still
+    * be queued on that context's driver thread, after its glFlush() returned.
+    * Our next submit must not overtake it, so wait until it is submitted (not
+    * until the GPU is done).  The token no longer names its context once the
+    * batch with that flush is handed to the driver thread, so from then on the
+    * flush is queued.  While it still does, it is not.  We can not flush another
+    * context, and waiting for it to do so could take forever, so a flush made
+    * after this point is not covered.
+    */
+   if (fence->ctx != ctx && fence->tc_token &&
+       !p_atomic_read(&fence->tc_token->tc) &&
+       !util_queue_fence_is_signalled(&fence->ready)) {
+      /* The other context may need a slot in the shared batch cache before it
+       * gets to that flush, and it can not evict our batches.  So do not hold
+       * any while we wait.
+       */
+      struct fd_batch *batch = fd_bc_last_batch(ctx);
+      if (batch) {
+         fd_bc_add_flush_deps(ctx, batch);
+         fd_batch_flush(batch);
+         fd_batch_reference(&batch, NULL);
+      }
+
+      util_queue_fence_wait(&fence->ready);
+   }
 
    /* NOTE: we don't expect the combination of fence-fd + async-flush-fence,
     * so timeout==0 is ok here:
