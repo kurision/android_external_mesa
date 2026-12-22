@@ -143,7 +143,11 @@ emit_zs(struct fd_ringbuffer *ring, struct pipe_surface *zsbuf,
 
       OUT_PKT4(ring, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
       OUT_RING(ring, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(fmt));
-      if (gmem) {
+      if (zsbuf->format == PIPE_FORMAT_S8_UINT) {
+         OUT_RING(ring, 0x00000000); /* no depth plane */
+         OUT_RING(ring, 0x00000000);
+         stride = size = 0;
+      } else if (gmem) {
          OUT_RING(ring, gmem->zsbuf_base[0]); /* RB_DEPTH_BUFFER_BASE */
          OUT_RING(ring, 0x00000000);          /* RB_DEPTH_BUFFER_BASE_HI */
       } else {
@@ -180,23 +184,28 @@ emit_zs(struct fd_ringbuffer *ring, struct pipe_surface *zsbuf,
          OUT_RING(ring, 0x00000000);
       }
 
-      if (rsc->stencil) {
+      /* a stencil-only buffer is a separate stencil buffer without depth */
+      struct fd_resource *stencil =
+         (zsbuf->format == PIPE_FORMAT_S8_UINT) ? rsc : rsc->stencil;
+
+      if (stencil) {
          if (gmem) {
-            stride = 1 * gmem->bin_w;
+            stride = stencil->layout.cpp * gmem->bin_w;
             size = stride * gmem->bin_h;
          } else {
-            stride = fd_resource_pitch(rsc->stencil, zsbuf->level);
-            size = fd_resource_layer_stride(rsc, zsbuf->level);
+            stride = fd_resource_pitch(stencil, zsbuf->level);
+            size = fd_resource_layer_stride(stencil, zsbuf->level);
          }
 
          OUT_PKT4(ring, REG_A5XX_RB_STENCIL_INFO, 5);
          OUT_RING(ring, A5XX_RB_STENCIL_INFO_SEPARATE_STENCIL);
          if (gmem) {
-            OUT_RING(ring, gmem->zsbuf_base[1]); /* RB_STENCIL_BASE_LO */
+            /* RB_STENCIL_BASE_LO */
+            OUT_RING(ring, gmem->zsbuf_base[stencil == rsc ? 0 : 1]);
             OUT_RING(ring, 0x00000000);          /* RB_STENCIL_BASE_HI */
          } else {
-            OUT_RELOC(ring, rsc->stencil->bo,
-               fd_resource_offset(rsc->stencil, zsbuf->level, zsbuf->first_layer),
+            OUT_RELOC(ring, stencil->bo,
+               fd_resource_offset(stencil, zsbuf->level, zsbuf->first_layer),
                       0, 0); /* RB_STENCIL_BASE_LO/HI */
          }
          OUT_RING(ring, A5XX_RB_STENCIL_PITCH(stride));
@@ -555,7 +564,7 @@ emit_mem2gmem_surf(struct fd_batch *batch, uint32_t base,
 
    assert(psurf->first_layer == psurf->last_layer);
 
-   if (buf == BLIT_S)
+   if (buf == BLIT_S && rsc->stencil)
       rsc = rsc->stencil;
 
    if ((buf == BLIT_ZS) || (buf == BLIT_S)) {
@@ -652,7 +661,8 @@ fd5_emit_tile_mem2gmem(struct fd_batch *batch, const struct fd_tile *tile)
       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
 
       if (!rsc->stencil || fd_gmem_needs_restore(batch, tile, FD_BUFFER_DEPTH))
-         emit_mem2gmem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf, BLIT_ZS);
+         emit_mem2gmem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf,
+                            pfb->zsbuf.format == PIPE_FORMAT_S8_UINT ? BLIT_S : BLIT_ZS);
       if (rsc->stencil && fd_gmem_needs_restore(batch, tile, FD_BUFFER_STENCIL))
          emit_mem2gmem_surf(batch, gmem->zsbuf_base[1], &pfb->zsbuf, BLIT_S);
    }
@@ -691,7 +701,7 @@ emit_gmem2mem_surf(struct fd_batch *batch, uint32_t base,
    if (!rsc->valid)
       return;
 
-   if (buf == BLIT_S)
+   if (buf == BLIT_S && rsc->stencil)
       rsc = rsc->stencil;
 
    offset =
@@ -732,7 +742,8 @@ fd5_emit_tile_gmem2mem(struct fd_batch *batch, const struct fd_tile *tile)
       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
 
       if (!rsc->stencil || (batch->resolve & FD_BUFFER_DEPTH))
-         emit_gmem2mem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf, BLIT_ZS);
+         emit_gmem2mem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf,
+                            pfb->zsbuf.format == PIPE_FORMAT_S8_UINT ? BLIT_S : BLIT_ZS);
       if (rsc->stencil && (batch->resolve & FD_BUFFER_STENCIL))
          emit_gmem2mem_surf(batch, gmem->zsbuf_base[1], &pfb->zsbuf, BLIT_S);
    }

@@ -309,8 +309,15 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
       if (buffers & FD_BUFFER_STENCIL)
          mask |= 0x2;
 
+      /* the only component of a stencil-only buffer is the first one */
+      bool s8 = pfb->zsbuf.format == PIPE_FORMAT_S8_UINT;
+      if (s8) {
+         clear = stencil & 0xff;
+         mask = (buffers & FD_BUFFER_STENCIL) ? 0x1 : 0;
+      }
+
       OUT_PKT4(ring, REG_A5XX_RB_BLIT_CNTL, 1);
-      OUT_RING(ring, A5XX_RB_BLIT_CNTL_BUF(BLIT_ZS));
+      OUT_RING(ring, A5XX_RB_BLIT_CNTL_BUF(s8 ? BLIT_S : BLIT_ZS));
 
       OUT_PKT4(ring, REG_A5XX_RB_CLEAR_CNTL, 1);
       OUT_RING(ring,

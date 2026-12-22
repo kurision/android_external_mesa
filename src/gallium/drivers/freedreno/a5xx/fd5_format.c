@@ -392,6 +392,11 @@ fd5_pipe2depth(enum pipe_format format)
    case PIPE_FORMAT_Z32_FLOAT:
    case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
       return DEPTH5_32;
+   case PIPE_FORMAT_S8_UINT:
+      /* Z32_S8 minus the Z32 plane, see emit_zs().  The stencil test is off
+       * with DEPTH5_NONE.
+       */
+      return DEPTH5_32;
    default:
       return ~0;
    }
