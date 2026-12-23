@@ -261,6 +261,7 @@ retry:
          bo->reloc_flags = FD_RELOC_FLAGS_INIT;
          BO_CACHE_INC(bucket, hits);
          fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_ACTIVE);
+         fd_bo_del_list_nocache(&freelist);
          return bo;
       }
       BO_CACHE_INC(bucket, misses);
