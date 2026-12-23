@@ -804,7 +804,10 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       }
    }
 
-   if (!emit->streamout_mask && info->num_outputs) {
+   /* Also for a program without outputs, when an earlier draw of the batch
+    * left streamout enabled.
+    */
+   if (!emit->streamout_mask && (info->num_outputs || ctx->batch->streamout)) {
       OUT_PKT7(ring, CP_CONTEXT_REG_BUNCH, 4);
       OUT_RING(ring, REG_A5XX_VPC_SO_CNTL);
       OUT_RING(ring, 0);

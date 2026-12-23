@@ -122,6 +122,8 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
    draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
 
    if (emit.streamout_mask) {
+      ctx->batch->streamout = true;
+
       struct fd_ringbuffer *ring = ctx->batch->draw;
 
       for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
