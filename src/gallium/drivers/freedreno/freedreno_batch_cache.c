@@ -372,9 +372,15 @@ alloc_batch_locked(struct fd_batch_cache *cache, struct fd_context *ctx,
    struct fd_batch *batch;
    uint32_t idx;
 
+   /* The last slot is for the auxiliary context.  It has no batches of its
+    * own that it could evict, and the contexts that hold all slots can be
+    * waiting for it.
+    */
+   uint32_t reserved = (ctx->flags & FD_CONTEXT_FLAG_AUX) ? 0 : 1u << 31;
+
    fd_screen_assert_locked(ctx->screen);
 
-   while ((idx = ffs(~cache->batch_mask)) == 0) {
+   while ((idx = ffs(~(cache->batch_mask | reserved))) == 0) {
 #if 0
       for (unsigned i = 0; i < ARRAY_SIZE(cache->batches); i++) {
          batch = cache->batches[i];
@@ -391,6 +397,8 @@ alloc_batch_locked(struct fd_batch_cache *cache, struct fd_context *ctx,
        */
       struct fd_batch *flush_batch = NULL;
       for (unsigned i = 0; i < ARRAY_SIZE(cache->batches); i++) {
+         if (!cache->batches[i])
+            continue;
          if (!flush_batch || (cache->batches[i]->seqno < flush_batch->seqno))
             if (check_batch(cache->batches[i], ctx))
                fd_batch_reference_locked(&flush_batch, cache->batches[i]);
