@@ -264,6 +264,12 @@ use_hw_binning(struct fd_batch *batch)
 {
    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
 
+   /* The binning cmdstream has no streamout state, so the first tile writes
+    * the output.  That one must not skip draws which are not visible there.
+    */
+   if (batch->streamout)
+      return false;
+
    /* workaround: Like on a3xx, hw binning and scissor optimization
     * don't play nice together.
     *
@@ -473,7 +479,7 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, batch->gmem_state);
    patch_render_cntl(batch, 0);
 
-   /* Enable stream output for the first pass (likely the binning). */
+   /* Enable stream output, for the first tile. */
    OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
    OUT_RING(ring, 0);
 
@@ -493,10 +499,6 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
    }
 
    fd5_set_render_mode(batch->ctx, ring, GMEM);
-
-   /* XXX If we're in gmem mode but not doing HW binning, then after the first
-    * tile we should disable stream output (fd6_gmem.c doesn't do that either).
-    */
 
    emit_samples_passed(batch, ring, false);
 }
@@ -676,6 +678,13 @@ fd5_emit_tile_renderprep(struct fd_batch *batch, const struct fd_tile *tile)
    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
 
+   /* Every tile runs all draws, but the output must be written once. */
+   if (batch->streamout && tile != &gmem->tile[0]) {
+      OUT_WFI5(ring);
+      OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
+      OUT_RING(ring, A5XX_VPC_SO_OVERRIDE_SO_DISABLE);
+   }
+
    OUT_PKT4(ring, REG_A5XX_RB_CNTL, 1);
    OUT_RING(ring,
             A5XX_RB_CNTL_WIDTH(gmem->bin_w) | A5XX_RB_CNTL_HEIGHT(gmem->bin_h));
@@ -829,7 +838,7 @@ fd5_emit_sysmem_prep(struct fd_batch *batch) assert_dt
    OUT_PKT4(ring, REG_A5XX_RB_WINDOW_OFFSET, 1);
    OUT_RING(ring, A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
 
-   /* Enable stream output, since there's no binning pass to put it in. */
+   /* Enable stream output. */
    OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
    OUT_RING(ring, 0);
 

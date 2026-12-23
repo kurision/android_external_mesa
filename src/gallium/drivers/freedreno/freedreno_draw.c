@@ -317,6 +317,29 @@ needs_indirect_barrier(struct fd_batch *batch, struct pipe_resource *prsc)
    return needs_barrier;
 }
 
+/* a5xx writes the streamout in the first tile, but every tile runs all draws
+ * of the batch.  If the batch already uses a buffer when a transform feedback
+ * pass starts or resumes, the later tiles would see the new contents too
+ * early.  Between the draws of an active pass the app may not use the buffer.
+ */
+static bool
+streamout_needs_new_batch(struct fd_context *ctx, struct fd_batch *batch)
+   assert_dt
+{
+   struct fd_streamout_stateobj *so = &ctx->streamout;
+
+   if (ctx->screen->gen != 5)
+      return false;
+
+   for (unsigned i = 0; i < so->num_targets; i++) {
+      if (so->targets[i] && ((so->reset | so->resumed) & (1 << i)) &&
+          batch_references_resource(batch, so->targets[i]->buffer))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
             unsigned drawid_offset,
@@ -387,6 +410,12 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       pctx->memory_barrier(pctx, PIPE_BARRIER_INDIRECT_BUFFER);
    }
 
+   if (unlikely(streamout_needs_new_batch(ctx, batch))) {
+      fd_batch_flush(batch);
+      fd_batch_reference(&batch, NULL);
+      batch = fd_context_batch_draw(ctx);
+   }
+
    batch_draw_tracking(batch, info, indirect);
 
    while (unlikely(batch->flushed)) {
@@ -428,6 +457,7 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       assert(num_draws == 1);
       ctx->streamout.offsets[i] += draws[0].count;
    }
+   ctx->streamout.resumed = 0;
 
    assert(!batch->flushed);
 

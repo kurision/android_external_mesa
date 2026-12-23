@@ -775,24 +775,29 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
          struct fd_bo *offset_bo = fd_resource(target->offset_buf)->bo;
 
+         /* Every tile runs this cmdstream, so set the start offset once per
+          * batch, in the prologue.  Then offset_bo holds the end offset after
+          * the batch, and a pass that continues in a later batch goes on from
+          * there.  It is in dwords, as the HW writes it.
+          */
          if (so->reset & (1 << i)) {
             assert(so->offsets[i] == 0);
 
-            OUT_PKT7(ring, CP_MEM_WRITE, 3);
-            OUT_RELOC(ring, offset_bo, 0, 0, 0);
-            /* the counter is in dwords, VPC_SO_BUFFER_OFFSET in bytes: */
-            OUT_RING(ring, target->base.buffer_offset >> 2);
+            struct fd_ringbuffer *prologue = fd_batch_get_prologue(ctx->batch);
 
-            OUT_PKT4(ring, REG_A5XX_VPC_SO_BUFFER_OFFSET(i), 1);
-            OUT_RING(ring, target->base.buffer_offset);
-         } else {
-            OUT_PKT7(ring, CP_MEM_TO_REG, 3);
-            OUT_RING(ring,
-                     CP_MEM_TO_REG_0_REG(REG_A5XX_VPC_SO_BUFFER_OFFSET(i)) |
-                        CP_MEM_TO_REG_0_SHIFT_BY_2 | CP_MEM_TO_REG_0_WAIT_CACHE_FLUSH |
-                        CP_MEM_TO_REG_0_CNT(0));
-            OUT_RELOC(ring, offset_bo, 0, 0, 0);
+            OUT_PKT7(prologue, CP_MEM_WRITE, 3);
+            OUT_RELOC(prologue, offset_bo, 0, 0, 0);
+            OUT_RING(prologue, target->base.buffer_offset >> 2);
+
+            OUT_PKT7(prologue, CP_WAIT_MEM_WRITES, 0);
          }
+
+         OUT_PKT7(ring, CP_MEM_TO_REG, 3);
+         OUT_RING(ring,
+                  CP_MEM_TO_REG_0_REG(REG_A5XX_VPC_SO_BUFFER_OFFSET(i)) |
+                     CP_MEM_TO_REG_0_SHIFT_BY_2 | CP_MEM_TO_REG_0_WAIT_CACHE_FLUSH |
+                     CP_MEM_TO_REG_0_CNT(0));
+         OUT_RELOC(ring, offset_bo, 0, 0, 0);
 
          // After a draw HW would write the new offset to offset_bo
          OUT_PKT4(ring, REG_A5XX_VPC_SO_FLUSH_BASE(i), 2);

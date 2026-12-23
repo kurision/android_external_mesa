@@ -425,9 +425,7 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
    /* If we have streamout, link against the real FS in the binning program,
     * rather than the dummy FS used for binning pass state, to ensure the
-    * OUTLOC's match.  Depending on whether we end up doing sysmem or gmem, the
-    * actual streamout could happen with either the binning pass or draw pass
-    * program, but the same streamout stateobj is used in either case:
+    * OUTLOC's match.
     */
    const struct ir3_shader_variant *link_fs = s[FS].v;
    if (do_streamout && emit->binning_pass)
@@ -477,9 +475,8 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
    /* If we have stream-out, we use the full shader for binning
     * pass, rather than the optimized binning pass one, so that we
-    * have all the varying outputs available for xfb.  So streamout
-    * state should always be derived from the non-binning pass
-    * program:
+    * have all the varying outputs available for xfb.  The streamout
+    * itself always happens with the draw pass program:
     */
    if (do_streamout && !emit->binning_pass)
       emit_stream_out(ring, s[VS].v, &l);

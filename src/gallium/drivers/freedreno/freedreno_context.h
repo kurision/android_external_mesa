@@ -87,6 +87,10 @@ struct fd_streamout_stateobj {
    struct pipe_stream_output_target *targets[PIPE_MAX_SO_BUFFERS];
    /* Bitmask of stream that should be reset. */
    unsigned reset;
+   /* Bitmask of streams that were bound to continue, not reset, and that no
+    * draw has used since.
+    */
+   unsigned resumed;
 
    unsigned num_targets;
    /* Track offset from vtxcnt for streamout data.  This counter

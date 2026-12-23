@@ -696,6 +696,8 @@ fd_set_stream_output_targets(struct pipe_context *pctx, unsigned num_targets,
       bool reset = (offsets[i] != (unsigned)-1);
 
       so->reset |= (reset << i);
+      if (targets[i] && !reset)
+         so->resumed |= (1 << i);
 
       if (targets[i]) {
          fd_resource_set_usage(targets[i]->buffer, FD_DIRTY_STREAMOUT);
