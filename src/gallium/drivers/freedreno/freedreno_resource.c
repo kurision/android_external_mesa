@@ -1439,7 +1439,12 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
 
    fd_bo_del(bo);
 
-   if (!ret && !(prsc->bind & PIPE_BIND_SHARED)) {
+   /* Not on a5xx: every BO there can be exported, so new storage does not help
+    * a failed export.  It would flush the batches of other contexts from this
+    * thread, and leave an earlier importer with the old BO.
+    */
+   if (!ret && !(prsc->bind & PIPE_BIND_SHARED) &&
+       !is_a5xx(fd_screen(pscreen))) {
 
       pctx = threaded_context_unwrap_sync(pctx);
 
