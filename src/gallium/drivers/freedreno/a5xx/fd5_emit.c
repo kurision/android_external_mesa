@@ -657,7 +657,17 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       OUT_RING(ring, A5XX_RB_VIEWPORT_ZCLAMP_FAR(zfar));
    }
 
-   if (dirty & FD_DIRTY_PROG)
+   /* With streamout every draw emits the program state, to enable streamout
+    * again.  It must come before the constants: fd5_program_emit() writes
+    * HLSQ_UPDATE_CNTL, which drops the constants that were just loaded.
+    *
+    * We really should switch to setting up program state at compile time so we
+    * can separate the SO state from the rest, and not recompute all the time.
+    */
+   const bool emit_prog =
+      (dirty & FD_DIRTY_PROG) ||
+      (vp->stream_output.num_outputs && ctx->streamout.num_targets);
+   if (emit_prog)
       fd5_program_emit(ctx, ring, emit);
 
    if (dirty & FD_DIRTY_RASTERIZER) {
@@ -800,13 +810,6 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       OUT_RING(ring, 0);
       OUT_RING(ring, REG_A5XX_VPC_SO_BUF_CNTL);
       OUT_RING(ring, 0);
-   } else if (emit->streamout_mask && !(dirty & FD_DIRTY_PROG)) {
-      /* reemit the program (if we haven't already) to re-enable streamout.  We
-       * really should switch to setting up program state at compile time so we
-       * can separate the SO state from the rest, and not recompute all the
-       * time.
-       */
-      fd5_program_emit(ctx, ring, emit);
    }
 
    if (dirty & FD_DIRTY_BLEND) {
@@ -872,7 +875,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
    /* The program's HLSQ_UPDATE_CNTL write discards state loaded before it
     * that no draw has used yet, so reload it after the program.
     */
-   bool reload = dirty & FD_DIRTY_PROG;
+   bool reload = emit_prog;
 
    if (reload || (ctx->dirty_shader[MESA_SHADER_VERTEX] & FD_DIRTY_SHADER_TEX)) {
       needs_border |=
