@@ -62,6 +62,7 @@
 #include "st_texture.h"
 #include "st_util.h"
 #include "pipe/p_context.h"
+#include "util/u_debug.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_inlines.h"
 #include "util/u_upload_mgr.h"
@@ -716,6 +717,19 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
 
    _mesa_override_extensions(ctx);
    _mesa_compute_version(ctx);
+
+   /* MESA_GLES_MAX_SAMPLES (Android property vendor.mesa.gles.max.samples):
+    * lower what GL_MAX_SAMPLES tells GLES apps. Without
+    * EXT_multisampled_render_to_texture (Adreno 5xx) an off-screen 4x layer
+    * costs about eight times a plain one, and Flutter Impeller uses such
+    * layers whenever the query returns at least four. This is below the GLES 3
+    * minimum, so it is off by default; multisampled renderbuffers still work.
+    */
+   ctx->Const.MaxSamplesReported = ctx->Const.MaxSamples;
+   if (_mesa_is_gles(ctx))
+      ctx->Const.MaxSamplesReported =
+         MIN2(ctx->Const.MaxSamples,
+              (unsigned) debug_get_num_option("MESA_GLES_MAX_SAMPLES", INT_MAX));
 
    if (ctx->Version == 0 ||
        !_mesa_initialize_dispatch_tables(ctx)) {

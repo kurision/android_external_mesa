@@ -473,6 +473,7 @@ struct gl_constants
    GLuint MaxColorAttachments;   /**< GL_EXT_framebuffer_object */
    GLuint MaxRenderbufferSize;   /**< GL_EXT_framebuffer_object */
    GLuint MaxSamples;            /**< GL_ARB_framebuffer_object */
+   GLuint MaxSamplesReported;    /**< Value of the GL_MAX_SAMPLES query */
 
    /**
     * GL_ARB_framebuffer_no_attachments
