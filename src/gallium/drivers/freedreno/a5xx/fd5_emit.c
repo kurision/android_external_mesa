@@ -113,7 +113,8 @@ fd5_emit_const_ptrs(struct fd_ringbuffer *ring, mesa_shader_stage type,
 static bool
 is_stateobj(struct fd_ringbuffer *ring)
 {
-   return false;
+   /* the draw and binning cmdstreams are growable, see fd5_state_group() */
+   return !!(ring->flags & FD_RINGBUFFER_STREAMING);
 }
 
 static void
@@ -499,6 +500,108 @@ fd5_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd5_emit *emit)
    OUT_RING(ring, A5XX_VFD_CONTROL_0_VTXCNT(j));
 }
 
+/* The CP loads a draw state group when it gets to a draw which is visible in the
+ * current tile.  Everything else in the draw cmdstream is executed again for
+ * each tile, also for the draws which are nowhere near it.
+ */
+enum fd5_state_id {
+   FD5_GROUP_PROG,
+   /* Constants, textures, SSBOs and images: a program change drops them. */
+   FD5_GROUP_RESOURCES,
+};
+
+DEBUG_GET_ONCE_BOOL_OPTION(a5xx_draw_state, "FD_A5XX_DRAW_STATE", true)
+
+static void
+fd5_state_group(struct fd_ringbuffer *ring, enum fd5_state_id id,
+                struct fd_ringbuffer *stateobj)
+{
+   OUT_PKT7(ring, CP_SET_DRAW_STATE, 3);
+   OUT_RING(ring, CP_SET_DRAW_STATE__0_COUNT(fd_ringbuffer_size(stateobj) / 4) |
+                     CP_SET_DRAW_STATE__0_GROUP_ID(id));
+   OUT_RB(ring, stateobj);
+   fd_ringbuffer_del(stateobj);
+}
+
+static struct fd_ringbuffer *
+fd5_build_prog_group(struct fd_context *ctx, struct fd5_emit *emit) assert_dt
+{
+   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
+      ctx->batch->submit, 0xc00, FD_RINGBUFFER_STREAMING);
+
+   fd5_program_emit(ctx, ring, emit);
+
+   /* The program enables streamout for its outputs.  Without targets, disable
+    * it here: the draw cmdstream does that before this group is loaded.
+    */
+   if (fd5_emit_get_vp(emit)->stream_output.num_outputs) {
+      bool active = false;
+
+      for (unsigned i = 0; i < ctx->streamout.num_targets; i++)
+         active |= !!ctx->streamout.targets[i];
+
+      if (!active) {
+         OUT_PKT7(ring, CP_CONTEXT_REG_BUNCH, 4);
+         OUT_RING(ring, REG_A5XX_VPC_SO_CNTL);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, REG_A5XX_VPC_SO_BUF_CNTL);
+         OUT_RING(ring, 0);
+      }
+   }
+
+   return ring;
+}
+
+static struct fd_ringbuffer *
+fd5_build_resources_group(struct fd_context *ctx, struct fd5_emit *emit) assert_dt
+{
+   const struct ir3_shader_variant *vp = fd5_emit_get_vp(emit);
+   const struct ir3_shader_variant *fp = fd5_emit_get_fp(emit);
+   struct fd_texture_stateobj *vtex = &ctx->tex[MESA_SHADER_VERTEX];
+   struct fd_texture_stateobj *ftex = &ctx->tex[MESA_SHADER_FRAGMENT];
+   unsigned size = 0x800;
+
+   size += 16 * (vp->constlen + fp->constlen);
+   size += 64 * (vtex->num_textures + vtex->num_samplers +
+                 ftex->num_textures + ftex->num_samplers);
+   size += 16 * util_last_bit(ctx->shaderbuf[MESA_SHADER_FRAGMENT].enabled_mask);
+   size += 256 * util_bitcount(ctx->shaderimg[MESA_SHADER_FRAGMENT].enabled_mask);
+
+   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
+      ctx->batch->submit, size, FD_RINGBUFFER_STREAMING);
+
+   /* The previous group may never have been loaded, so this one needs all. */
+   enum fd_dirty_shader_state vs_dirty = ctx->dirty_shader[MESA_SHADER_VERTEX];
+   enum fd_dirty_shader_state fs_dirty = ctx->dirty_shader[MESA_SHADER_FRAGMENT];
+
+   ctx->dirty_shader[MESA_SHADER_VERTEX] |= FD_DIRTY_SHADER_PROG;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= FD_DIRTY_SHADER_PROG;
+
+   ir3_emit_vs_consts(vp, ring, ctx, emit->info, emit->indirect, emit->draw);
+   ir3_emit_fs_consts(fp, ring, ctx);
+
+   ctx->dirty_shader[MESA_SHADER_VERTEX] = vs_dirty;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] = fs_dirty;
+
+   bool needs_border = emit_textures(ctx, ring, SB4_VS_TEX, vtex);
+   OUT_PKT4(ring, REG_A5XX_TPL1_VS_TEX_COUNT, 1);
+   OUT_RING(ring, vtex->num_textures);
+
+   needs_border |= emit_textures(ctx, ring, SB4_FS_TEX, ftex);
+   OUT_PKT4(ring, REG_A5XX_TPL1_FS_TEX_COUNT, 1);
+   OUT_RING(ring, ctx->shaderimg[MESA_SHADER_FRAGMENT].enabled_mask
+                     ? ~0
+                     : ftex->num_textures);
+
+   if (needs_border)
+      emit_border_color(ctx, ring);
+
+   emit_ssbos(ctx, ring, SB4_SSBO, &ctx->shaderbuf[MESA_SHADER_FRAGMENT], fp);
+   fd5_emit_images(ctx, ring, MESA_SHADER_FRAGMENT, fp);
+
+   return ring;
+}
+
 void
 fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
                struct fd5_emit *emit)
@@ -664,11 +767,22 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
     * We really should switch to setting up program state at compile time so we
     * can separate the SO state from the rest, and not recompute all the time.
     */
+   /* The binning cmdstream is executed only once.  Shaders in the cmdstream
+    * can be too large for a group.
+    */
+   const bool use_groups = !emit->binning_pass && emit->info &&
+                           !FD_DBG(DIRECT) && debug_get_option_a5xx_draw_state();
    const bool emit_prog =
       (dirty & FD_DIRTY_PROG) ||
-      (vp->stream_output.num_outputs && ctx->streamout.num_targets);
-   if (emit_prog)
+      (vp->stream_output.num_outputs &&
+       (ctx->streamout.num_targets || use_groups));
+   if (use_groups) {
+      if (emit_prog) {
+         fd5_state_group(ring, FD5_GROUP_PROG, fd5_build_prog_group(ctx, emit));
+      }
+   } else if (emit_prog) {
       fd5_program_emit(ctx, ring, emit);
+   }
 
    if (dirty & FD_DIRTY_RASTERIZER) {
       struct fd5_rasterizer_stateobj *rasterizer =
@@ -753,9 +867,11 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
                         A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(smask_regid));
    }
 
-   ir3_emit_vs_consts(vp, ring, ctx, emit->info, emit->indirect, emit->draw);
-   if (!emit->binning_pass)
-      ir3_emit_fs_consts(fp, ring, ctx);
+   if (!use_groups) {
+      ir3_emit_vs_consts(vp, ring, ctx, emit->info, emit->indirect, emit->draw);
+      if (!emit->binning_pass)
+         ir3_emit_fs_consts(fp, ring, ctx);
+   }
 
    const struct ir3_stream_output_info *info = &vp->stream_output;
    if (info->num_outputs) {
@@ -824,7 +940,8 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       struct fd5_blend_stateobj *blend = fd5_blend_stateobj(ctx->blend);
       uint32_t i;
 
-      for (i = 0; i < A5XX_MAX_RENDER_TARGETS; i++) {
+      /* the framebuffer doesn't change within a batch */
+      for (i = 0; i < MAX2(pfb->nr_cbufs, 1); i++) {
          enum pipe_format format = pipe_surface_format(&pfb->cbufs[i]);
          bool is_int = util_format_is_pure_integer(format);
          bool has_alpha = util_format_has_alpha(format);
@@ -884,6 +1001,18 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
     * that no draw has used yet, so reload it after the program.
     */
    bool reload = emit_prog;
+
+   if (use_groups) {
+      if (reload || vp->need_driver_params ||
+          ctx->dirty_shader[MESA_SHADER_VERTEX] ||
+          ctx->dirty_shader[MESA_SHADER_FRAGMENT])
+         fd5_state_group(ring, FD5_GROUP_RESOURCES,
+                         fd5_build_resources_group(ctx, emit));
+
+      OUT_PKT4(ring, REG_A5XX_TPL1_CS_TEX_COUNT, 1);
+      OUT_RING(ring, 0);
+      return;
+   }
 
    if (reload || (ctx->dirty_shader[MESA_SHADER_VERTEX] & FD_DIRTY_SHADER_TEX)) {
       needs_border |=
