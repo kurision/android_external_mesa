@@ -629,10 +629,11 @@ crocus_resource_create_for_buffer(struct pipe_screen *pscreen,
 }
 
 static struct pipe_resource *
-crocus_resource_create_with_modifiers(struct pipe_screen *pscreen,
-                                      const struct pipe_resource *templ,
-                                      const uint64_t *modifiers,
-                                      int modifiers_count)
+crocus_resource_create_for_image(struct pipe_screen *pscreen,
+                                 const struct pipe_resource *templ,
+                                 const uint64_t *modifiers,
+                                 int modifiers_count,
+                                 unsigned row_pitch_B)
 {
    struct crocus_screen *screen = (struct crocus_screen *)pscreen;
    struct intel_device_info *devinfo = &screen->devinfo;
@@ -655,7 +656,7 @@ crocus_resource_create_with_modifiers(struct pipe_screen *pscreen,
       goto fail;
 
    const bool isl_surf_created_successfully =
-      crocus_resource_configure_main(screen, res, templ, modifier, 0);
+      crocus_resource_configure_main(screen, res, templ, modifier, row_pitch_B);
    if (!isl_surf_created_successfully)
       goto fail;
 
@@ -722,6 +723,16 @@ fail:
    crocus_resource_destroy(pscreen, &res->base.b);
    return NULL;
 
+}
+
+static struct pipe_resource *
+crocus_resource_create_with_modifiers(struct pipe_screen *pscreen,
+                                      const struct pipe_resource *templ,
+                                      const uint64_t *modifiers,
+                                      int modifier_count)
+{
+   return crocus_resource_create_for_image(pscreen, templ, modifiers,
+                                           modifier_count, 0);
 }
 
 static struct pipe_resource *
@@ -1174,14 +1185,37 @@ crocus_map_copy_region(struct crocus_transfer *map)
       .format = res->internal_format,
    };
 
-   if (xfer->resource->target == PIPE_BUFFER)
+   if (xfer->resource->target == PIPE_BUFFER) {
       templ.target = PIPE_BUFFER;
-   else if (templ.array_size > 1)
-      templ.target = PIPE_TEXTURE_2D_ARRAY;
-   else
-      templ.target = PIPE_TEXTURE_2D;
+      map->staging = crocus_resource_create_for_buffer(pscreen, &templ);
+   } else {
+      templ.target = templ.array_size > 1 ? PIPE_TEXTURE_2D_ARRAY
+                                          : PIPE_TEXTURE_2D;
 
-   map->staging = crocus_resource_create(pscreen, &templ);
+      unsigned row_pitch_B = 0;
+
+#ifdef ANDROID
+      /* Staging buffers for stall-avoidance blits don't always have the
+       * same restrictions on stride as the original buffer.  For example,
+       * the original buffer may be used for scanout, while the staging
+       * buffer will not be.  So we may compute a smaller stride for the
+       * staging buffer than the original.
+       *
+       * Normally, this is good, as it saves memory.  Unfortunately, for
+       * Android, gbm_gralloc incorrectly asserts that the stride returned
+       * by gbm_bo_map() must equal the result of gbm_bo_get_stride(),
+       * which simply isn't always the case.
+       *
+       * Because gralloc is unlikely to be fixed, we hack around it in crocus
+       * by forcing the staging buffer to have a matching stride.
+       */
+      if (crocus_bo_is_external(res->bo))
+         row_pitch_B = res->surf.row_pitch_B;
+#endif
+
+      map->staging =
+         crocus_resource_create_for_image(pscreen, &templ, NULL, 0, row_pitch_B);
+   }
 
    /* If we fail to create a staging resource, the caller will fallback
     * to mapping directly on the CPU.

@@ -83,7 +83,7 @@ MESA3D_GLES_BINS := \
     $($(M_TARGET_PREFIX)MESA3D_LIBGLESV2_BIN) \
 
 MESON_GEN_NINJA := \
-	cd $(MESON_OUT_DIR) && PATH=/usr/bin:/usr/local/bin:$$PATH meson ./build     \
+	cd $(MESON_OUT_DIR) && PATH=~/.cargo/bin:$(AOSP_ABSOLUTE_PATH)/prebuilts/mesa-build-dep/bin:/usr/bin:/usr/local/bin:$$PATH meson ./build \
 	--cross-file $(call relative-to-absolute,$(MESON_GEN_DIR))/aosp_cross        \
 	--buildtype=release                                                          \
 	-Dplatforms=android                                                          \
@@ -94,15 +94,24 @@ MESON_GEN_NINJA := \
 	-Dgbm-backends-path=/vendor/$(MESA3D_LIB_DIR)                                \
 	-Degl=$(if $(BOARD_MESA3D_GALLIUM_DRIVERS),enabled,disabled)                 \
 	-Dllvm=$(if $(MESON_GEN_LLVM_STUB),enabled,disabled)                         \
+	-Damd-use-llvm=$(if $(MESON_GEN_LLVM_STUB),$(or $(call math_gt_or_eq,$(LLVM_VERSION_MAJOR),18),false),false) \
 	-Damdgpu-virtio=$(if $(filter true,$(BOARD_MESA3D_AMDGPU_VIRTIO)),true,false)\
 	-Dcpp_rtti=false                                                             \
 	-Dlmsensors=disabled                                                         \
 	-Dandroid-libbacktrace=disabled                                              \
+	-Dxmlconfig=enabled															 \
 	$(BOARD_MESA3D_MESON_ARGS)                                                   \
 
-MESON_BUILD := PATH=/usr/bin:/bin:/sbin:$$PATH ninja -C $(MESON_OUT_DIR)/build
+MESON_BUILD := PATH=~/.cargo/bin:$(AOSP_ABSOLUTE_PATH)/prebuilts/mesa-build-dep/bin:/usr/bin:/bin:/sbin:$$PATH ninja -C $(MESON_OUT_DIR)/build
 
 $(MESON_GEN_FILES_TARGET): MESON_CPU_FAMILY := $(subst arm64,aarch64,$(TARGET_$(M_TARGET_PREFIX)ARCH))
+
+# PRIVATE_CC/PRIVATE_CXX may be prefixed with wrappers (RBE's rewrapper, ccache, ...).
+# Meson must see the real compiler binary, otherwise it fails with
+# "Unknown compiler(s)". The compiler is always the last word.
+define check-compiler
+$(subst prebuilts/,$(AOSP_ABSOLUTE_PATH)/prebuilts/,$(lastword $(1)))
+endef
 
 define create-pkgconfig
 echo -e "Name: $2" \
@@ -153,11 +162,13 @@ $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_LIBCRT_BUILTINS := $(my_target_libcrt_
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_LIBATOMIC := $(my_target_libatomic)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_CRTBEGIN_SO_O := $(my_target_crtbegin_so_o)
 $(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_CRTEND_SO_O := $(my_target_crtend_so_o)
+$(MESON_GEN_FILES_TARGET): PRIVATE_TARGET_TRIPLE := $(subst armv7a-linux-androideabi,armv7-linux-androideabi,$(my_target_triple))
 ##
 
 define m-lld-flags
   -Wl,-e,main \
   -nostdlib -Wl,--gc-sections \
+  -Wl,-rpath,\$$ORIGIN \
   $(PRIVATE_TARGET_CRTBEGIN_SO_O) \
   $(PRIVATE_ALL_OBJECTS) \
   -Wl,--whole-archive \
@@ -251,11 +262,15 @@ $(MESON_GEN_FILES_TARGET): $(sort $(shell find -L $(MESA3D_TOP) -not -path '*/\.
                              $(foreach inc,$(nospace-includes),'$(call abs-include,$(inc))', )'']\n" \
 		"c_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                          \
 		"cpp_link_args = [$(foreach flag, $(m-lld-flags-cleaned),'$(flag)',)'']\n"                                        \
+		"bindgen_clang_arguments = ['-nostdlibinc' \
+                             $(foreach inc,$(nospace-includes),, '$(call abs-include,$(inc))')]\n" \
 		"needs_exe_wrapper = true\n"                                                                                      \
+		"skip_sanity_check = true\n"                                                                                      \
 		"[binaries]\n"                                                                                                    \
 		"ar = '$(AOSP_ABSOLUTE_PATH)/$($($(M_TARGET_PREFIX))TARGET_AR)'\n"                                                \
-		"c = [$(foreach arg,$(PRIVATE_CC),'$(subst prebuilts/,$(AOSP_ABSOLUTE_PATH)/prebuilts/,$(arg))',)'']\n"           \
-		"cpp = [$(foreach arg,$(PRIVATE_CXX),'$(subst prebuilts/,$(AOSP_ABSOLUTE_PATH)/prebuilts/,$(arg))',)'']\n"        \
+		"c = ['$(call check-compiler,$(PRIVATE_CC))']\n"                                                                  \
+		"cpp = ['$(call check-compiler,$(PRIVATE_CXX))']\n"                                                               \
+		"rust = ['rustc', '--target', '$(PRIVATE_TARGET_TRIPLE)', '-C', 'panic=abort', '-C', 'link-args=-target $(PRIVATE_TARGET_TRIPLE) -lc']\n"          \
 		"c_ld = 'lld'\n"                                                                                                  \
 		"cpp_ld = 'lld'\n\n"                                                                                              \
 		"pkgconfig = ['env', 'PKG_CONFIG_LIBDIR=' + '$(call relative-to-absolute,$(MESON_GEN_DIR))', '/usr/bin/pkg-config']\n\n" \
