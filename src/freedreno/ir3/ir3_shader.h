@@ -176,6 +176,7 @@ struct ir3_ubo_analysis_state {
    struct ir3_ubo_range range[IR3_MAX_UBO_PUSH_RANGES];
    uint32_t num_enabled;
    uint32_t size;
+   bool push_whole_ubo; /* also for loads with an unknown range */
 };
 
 enum ir3_push_consts_type {

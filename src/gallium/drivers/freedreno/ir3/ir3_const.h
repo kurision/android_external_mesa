@@ -192,6 +192,15 @@ ir3_emit_user_consts(const struct ir3_shader_variant *v,
             free(padded);
          }
       } else {
+         /* The bound range can be smaller than the block.  The CP loads
+          * constants in units of four vec4.
+          */
+         uint32_t avail = cb->buffer_size > state->range[i].start ?
+                          align(cb->buffer_size - state->range[i].start, 64) : 0;
+         size = MIN2(size, avail);
+         if (size == 0)
+            continue;
+
          emit_const_prsc(ring, v, state->range[i].offset / 4, offset, size / 4,
                          cb->buffer);
       }

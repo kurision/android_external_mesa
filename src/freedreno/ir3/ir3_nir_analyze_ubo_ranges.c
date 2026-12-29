@@ -9,9 +9,31 @@
 #include "ir3_compiler.h"
 #include "ir3_nir.h"
 
+/* The declared size of a GL uniform block, or ~0 if it isn't known. */
+static uint32_t
+get_ubo_declared_size(nir_shader *nir, nir_intrinsic_instr *instr)
+{
+   if (instr->intrinsic != nir_intrinsic_load_ubo ||
+       !nir->info.first_ubo_is_default_ubo || !nir_src_is_const(instr->src[0]))
+      return ~0;
+
+   nir_foreach_variable_with_modes (var, nir, nir_var_mem_ubo) {
+      /* An array of blocks is one variable for several UBOs. */
+      if (var->data.driver_location != nir_src_as_uint(instr->src[0]) ||
+          !var->interface_type || glsl_type_is_array(var->type))
+         continue;
+
+      unsigned size = glsl_get_explicit_size(var->interface_type, false);
+      return size ? size : ~0;
+   }
+
+   return ~0;
+}
+
 static inline bool
 get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
-                   uint32_t alignment, struct ir3_ubo_range *r)
+                   uint32_t alignment, bool push_whole_ubo,
+                   struct ir3_ubo_range *r)
 {
    uint32_t offset =
       nir_intrinsic_has_range_base(instr) ? nir_intrinsic_range_base(instr) : 0;
@@ -25,6 +47,12 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
       if (nir_intrinsic_has_offset_shift(instr))
          offset <<= nir_intrinsic_offset_shift(instr);
       size = nir_intrinsic_dest_components(instr) * 4;
+   }
+
+   /* It isn't known which part an indirect load reads: take all of the UBO. */
+   if (size == ~0 && push_whole_ubo) {
+      offset = 0;
+      size = get_ubo_declared_size(nir, instr);
    }
 
    /* If we haven't figured out the range accessed in the UBO, bail. */
@@ -138,7 +166,7 @@ gather_ubo_ranges(nir_shader *nir, nir_intrinsic_instr *instr,
       return;
 
    struct ir3_ubo_range r;
-   if (!get_ubo_load_range(nir, instr, alignment, &r))
+   if (!get_ubo_load_range(nir, instr, alignment, state->push_whole_ubo, &r))
       return;
 
    /* See if there's an existing range for this UBO we want to merge into. */
@@ -272,7 +300,8 @@ lower_ubo_load_to_uniform(nir_intrinsic_instr *instr, nir_builder *b,
    b->cursor = nir_before_instr(&instr->instr);
 
    struct ir3_ubo_range r;
-   if (!get_ubo_load_range(b->shader, instr, alignment, &r)) {
+   if (!get_ubo_load_range(b->shader, instr, alignment, state->push_whole_ubo,
+                           &r)) {
       if (instr->intrinsic == nir_intrinsic_load_ubo)
          track_ubo_use(instr, b, num_ubos);
       return false;
@@ -653,6 +682,11 @@ ir3_nir_analyze_ubo_ranges(nir_shader *nir, struct ir3_shader_variant *v)
 
    if (ir3_shader_debug & IR3_DBG_NOUBOOPT)
       return;
+
+   /* Before a6xx, a load that isn't pushed is a global memory load for every
+    * invocation, and in a loop for every iteration.
+    */
+   state->push_whole_ubo = compiler->gen < 6;
 
    uint32_t upload_remaining = max_upload;
    bool push_ubos = compiler->options.push_ubo_with_preamble;
