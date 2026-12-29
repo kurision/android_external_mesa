@@ -757,6 +757,8 @@ DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_draws, "FD_A506_RESTORE_MAX_DRAWS", 1
  * area; -1 = no limit (debug.mesa.fd.a506.restore.max.samples on Android)
  */
 DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_samples, "FD_A506_RESTORE_MAX_SAMPLES", 300)
+/* The same for batches that also clear depth/stencil without keeping it. */
+DEBUG_GET_ONCE_NUM_OPTION(a506_zsclear_max_draws, "FD_A506_ZSCLEAR_MAX_DRAWS", 4)
 
 void
 fd_gmem_render_tiles(struct fd_batch *batch)
@@ -808,8 +810,11 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        (batch->restore & FD_BUFFER_COLOR) &&
        !((batch->restore | batch->resolve) &
          (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
-       !batch->cleared && pfb->samples <= 1 && !FD_DBG(GMEM)) {
-      int64_t max_draws = debug_get_option_a506_restore_max_draws();
+       !(batch->cleared & FD_BUFFER_COLOR) && pfb->samples <= 1 &&
+       !FD_DBG(GMEM)) {
+      int64_t max_draws = batch->cleared
+                             ? debug_get_option_a506_zsclear_max_draws()
+                             : debug_get_option_a506_restore_max_draws();
       if (max_draws < 0 || batch->num_draws <= max_draws) {
          int64_t samples = fd_autotune_samples_passed(&ctx->autotune, batch);
          int64_t max_samples = debug_get_option_a506_restore_max_samples();
